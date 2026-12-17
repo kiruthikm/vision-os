@@ -221,6 +221,19 @@ def ensure_detection_event_id_column():
                         "ON detections (source, timestamp)"
                     )
                 )
+            # "Was this sequence number of this camera stored already?" is asked for every incoming event. Without this
+            # index the database reads every row of the camera (about ten seconds for 17,000 rows on the hosted
+            # database); with it, a fraction of a millisecond. Only built when missing, so a database that has it is not
+            # touched (building one takes a short lock on the table).
+            if table_name == "detections" and not any(
+                ix.get("name") == "ix_detections_device_camera_sequence" for ix in inspector.get_indexes(table_name)
+            ):
+                connection.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_detections_device_camera_sequence "
+                        "ON detections (device_id, camera_id, sequence_number)"
+                    )
+                )
             if table_name == "embeddings" and "model_version" not in columns:
                 connection.execute(
                     text(

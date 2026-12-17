@@ -41,6 +41,44 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+# Events sent on a request of their own, ahead of the batch: only fresh critical ones, and only a few per cycle.
+URGENT_SINGLE_LIMIT = int(os.environ.get("EVENT_SYNC_URGENT_SINGLE_LIMIT", "3"))
+URGENT_MAX_AGE_SECONDS = float(os.environ.get("EVENT_SYNC_URGENT_MAX_AGE_SECONDS", "30"))
+
+
+def _spread_across_cameras(events: list, limit: int) -> list:
+    """Up to `limit` events, taking turns between cameras; each camera's own events keep their order.
+
+    The server saves different cameras side by side but one camera's events one after the other. Oldest-first order
+    makes a batch out of whatever one busy camera piled up, which is no faster than sending them singly."""
+    if len(events) <= limit:
+        return events
+    from collections import OrderedDict, deque
+    queues: "OrderedDict[Any, deque]" = OrderedDict()
+    for ev in events:
+        queues.setdefault(ev.get("camera_id"), deque()).append(ev)
+    chosen: list = []
+    while len(chosen) < limit and queues:
+        for cam in list(queues):
+            chosen.append(queues[cam].popleft())
+            if not queues[cam]:
+                del queues[cam]
+            if len(chosen) >= limit:
+                break
+    return chosen
+
+
+def _event_age_seconds(event: Dict[str, Any]) -> float:
+    """Seconds since the event was captured; a very large number when the timestamp cannot be read (so it is batched)."""
+    try:
+        ts = datetime.fromisoformat(str(event.get("capture_timestamp")))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=IST)
+        return max(0.0, (datetime.now(IST) - ts).total_seconds())
+    except Exception:
+        return 1e9
+
+
 class PriorityRuleEngine:
     @staticmethod
     def get_priority(identity: str, confidence: float, role: str = None) -> Tuple[int, str]:
@@ -356,10 +394,29 @@ class DetectionLogger:
         # Recover any events stranded in SENDING state during a previous process crash
         self.ledger.recover_sending_events()
 
-        max_retries = 5
+        # This thread starts while the API it posts to (usually this same process) is still starting up. Every attempt
+        # in that window is refused, the failures fill the network monitor's window, and it then throttles the sender
+        # (small batches, long pauses, non-critical events skipped) for minutes after the API is up. Wait for the API.
+        wait_until = time.time() + float(os.environ.get("EVENT_SYNC_STARTUP_WAIT_SECONDS", "120"))
+        while not self._stop_event.is_set() and time.time() < wait_until:
+            try:
+                with urllib.request.urlopen(urllib.request.Request(f"{api_url}/health"), timeout=2.0):
+                    break
+            except HTTPError:
+                break  # something answered: the API is listening
+            except Exception:
+                self._stop_event.wait(1.0)
+
+        # A timeout or a refused connection is the server being busy or restarting, not a bad event: keep trying for
+        # a good while (about 15 minutes with these numbers) before giving an event up as FAILED.
+        max_retries = int(os.environ.get("EVENT_SYNC_MAX_RETRIES", "20"))
         base_backoff = 2.0
-        max_backoff = 300.0
-        
+        max_backoff = float(os.environ.get("EVENT_SYNC_MAX_BACKOFF_SECONDS", "60"))
+        # How long to wait for the server to answer one batch. The server saves a batch's cameras side by side, but a
+        # busy machine can still take a while; giving up early only makes the retry pile up behind it.
+        batch_timeout = float(os.environ.get("EVENT_SYNC_BATCH_TIMEOUT_SECONDS", "45"))
+        single_timeout = float(os.environ.get("EVENT_SYNC_SINGLE_TIMEOUT_SECONDS", "15"))
+
         last_reconciliation = 0.0
         reconciliation_interval = 60.0
         last_starvation_check = 0.0
@@ -388,8 +445,9 @@ class DetectionLogger:
                 batch_limit = 10
                 sleep_delay = 10.0
                 
-            # Get events ready for sync (QUEUED or RETRYING where next_retry_at is due)
-            pending = self.ledger.get_pending_events(limit=batch_limit)
+            # Get events ready for sync (QUEUED or RETRYING where next_retry_at is due). Look at a wider window than one
+            # batch and take turns between cameras, so a batch spans cameras and the server can save them side by side.
+            pending = _spread_across_cameras(self.ledger.get_pending_events(limit=batch_limit * 4), batch_limit)
             
             if not pending:
                 time.sleep(sleep_delay)
@@ -397,6 +455,10 @@ class DetectionLogger:
 
             critical_events = []
             batched_events = []
+            cycle_start = time.time()
+            post_seconds = 0.0
+            record_seconds = 0.0
+            failed_events = 0  # events of this cycle the server did not take
 
             for event in pending:
                 event_id = event['event_id']
@@ -479,13 +541,26 @@ class DetectionLogger:
                     api_payload["algorithm_version"] = v_b.get("algorithm_version")
                     api_payload["version_bundle_hash"] = v_b.get("bundle_hash")
 
-                if is_critical:
+                # Only a fresh, genuinely critical event (a blacklist match, say) goes out alone and at once. Everything
+                # else, however it was ranked, travels in the batch. Ranking is not a good test of urgency here: an unknown
+                # face with a strong detector score counts as "high", and the anti-starvation rule lifts anything that waited
+                # more than five minutes up to "critical", so most of a backlog is "critical". Sending those one at a time
+                # capped delivery at about one event a second, and the backlog kept itself slow.
+                if (
+                    queue_priority >= 100
+                    and retry_count == 0
+                    and len(critical_events) < URGENT_SINGLE_LIMIT
+                    and _event_age_seconds(event) < URGENT_MAX_AGE_SECONDS
+                ):
                     critical_events.append((event, api_payload))
                 else:
                     batched_events.append((event, api_payload))
 
+            prepare_seconds = time.time() - cycle_start
+
             # Helper to handle network response for events
             def handle_result(event, api_payload, error_code=None, error_reason=None, is_fatal=False):
+                nonlocal failed_events
                 event_id = event['event_id']
                 retry_count = event.get('retry_count', 0)
                 queue_priority = event.get('queue_priority', 10)
@@ -498,6 +573,7 @@ class DetectionLogger:
                     logger.debug(f"Event {event_id} synced to cloud and COMPLETED")
                 else:
                     # Handle Failure
+                    failed_events += 1
                     if is_fatal or (not is_critical and retry_count >= max_retries):
                         self.ledger.transition_state(
                             event_id, 
@@ -520,8 +596,8 @@ class DetectionLogger:
                         )
                         logger.info(f"Event {event_id} RETRYING in {wait_time:.1f}s: {error_reason}")
 
-            # Send critical events immediately (one by one for maximal reliability)
-            for event, payload in critical_events:
+            def send_single(event, payload):
+                """Send one event on its own request: its outcome is judged by itself."""
                 start_time = time.time()
                 req_bytes = len(json.dumps(payload).encode('utf-8'))
                 try:
@@ -531,7 +607,7 @@ class DetectionLogger:
                         headers={'Content-Type': 'application/json', 'X-API-Key': api_key},
                         method='POST'
                     )
-                    with urllib.request.urlopen(req, timeout=5.0) as f:
+                    with urllib.request.urlopen(req, timeout=single_timeout) as f:
                         pass
                     latency = (time.time() - start_time) * 1000
                     self.network_monitor.record_request(True, latency, bytes_sent=req_bytes, events_sent=1)
@@ -546,6 +622,10 @@ class DetectionLogger:
                     self.network_monitor.record_request(False, latency)
                     handle_result(event, payload, error_reason=str(e), is_fatal=False)
 
+            # Urgent events go out immediately, one by one
+            for event, payload in critical_events:
+                send_single(event, payload)
+
             # Send batched events
             if batched_events:
                 start_time = time.time()
@@ -558,15 +638,21 @@ class DetectionLogger:
                         headers={'Content-Type': 'application/json', 'X-API-Key': api_key},
                         method='POST'
                     )
-                    with urllib.request.urlopen(req, timeout=10.0) as f:
+                    with urllib.request.urlopen(req, timeout=batch_timeout) as f:
                         raw_resp = f.read().decode('utf-8')
                         resp_data = json.loads(raw_resp) if raw_resp else []
-                    
+
                     succeeded_event_ids = {
                         item.get("event_id") for item in resp_data if isinstance(item, dict) and item.get("event_id")
                     }
                     latency = (time.time() - start_time) * 1000
-                    self.network_monitor.record_request(True, latency, bytes_sent=req_bytes, events_sent=len(succeeded_event_ids))
+                    post_seconds = latency / 1000.0
+                    # The monitor's latency limit is per request. A batch carries many events, so judge it per event or a
+                    # big batch makes a healthy link look degraded and throttles the sender for no reason.
+                    self.network_monitor.record_request(
+                        True, latency / max(1, len(batched_events)), bytes_sent=req_bytes, events_sent=len(succeeded_event_ids)
+                    )
+                    record_start = time.time()
                     for event, payload in batched_events:
                         ev_id = event['event_id']
                         if ev_id in succeeded_event_ids:
@@ -578,23 +664,48 @@ class DetectionLogger:
                                 error_reason="Batch item omitted by server (validation or database failure)",
                                 is_fatal=False
                             )
+                    record_seconds = time.time() - record_start
                 except HTTPError as e:
                     fatal = 400 <= e.code < 500 and e.code != 429
                     latency = (time.time() - start_time) * 1000
                     self.network_monitor.record_request(False, latency)
-                    for event, payload in batched_events:
-                        handle_result(event, payload, error_code=e.code, error_reason=f"HTTP {e.code}: {e.reason}", is_fatal=fatal)
+                    if fatal and len(batched_events) > 1:
+                        # The server refuses a whole request over one malformed event. Give each event its own request to
+                        # find the bad one, instead of failing every event in the batch for it.
+                        for event, payload in batched_events:
+                            send_single(event, payload)
+                    else:
+                        for event, payload in batched_events:
+                            handle_result(event, payload, error_code=e.code, error_reason=f"HTTP {e.code}: {e.reason}", is_fatal=fatal)
                 except Exception as e:
                     latency = (time.time() - start_time) * 1000
                     self.network_monitor.record_request(False, latency)
                     for event, payload in batched_events:
                         handle_result(event, payload, error_reason=str(e), is_fatal=False)
 
-            # Delay to yield loop and respect degraded states
-            time.sleep(sleep_delay if not critical_events else 0.1)
+            cycle_seconds = time.time() - cycle_start
+            if batched_events and (len(batched_events) >= 10 or cycle_seconds > 2.0):
+                # Where the time of one sync cycle goes: reading/preparing events, the server saving them, and
+                # writing the outcome back to the local ledger. Shows which part limits delivery.
+                logger.info(
+                    "Event sync: %d events in %.1fs (prepare %.1fs, server %.1fs, record %.1fs)",
+                    len(batched_events), cycle_seconds, prepare_seconds, post_seconds, record_seconds,
+                )
 
-            # Small delay to yield loop
-            time.sleep(0.1)
+            # A full batch means more is waiting: go straight on while the link is healthy. Sleeping a second after every
+            # batch capped delivery at a few dozen events a minute however fast the server answered.
+            # A cycle in which the server took every event shows the link works, whatever the monitor's recent history says
+            # (one slow answer or a restart keeps it at "degraded" for twenty requests, and each cycle then slept five
+            # seconds). Only a failing cycle earns the pause.
+            link_ok = network_state == NetworkState.GOOD or (network_state == NetworkState.DEGRADED and failed_events == 0)
+            if len(pending) >= batch_limit and link_ok:
+                time.sleep(0.05)
+            else:
+                # Delay to yield loop and respect degraded states
+                time.sleep(sleep_delay if not critical_events else 0.1)
+
+                # Small delay to yield loop
+                time.sleep(0.1)
 
     def get_stats(self) -> dict:
         """Get statistics from ledger."""

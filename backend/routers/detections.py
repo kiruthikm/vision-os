@@ -1,15 +1,18 @@
 
 from fastapi import APIRouter, Depends
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta
 from typing import List
+from concurrent.futures import ThreadPoolExecutor
+import os
 import uuid
 import json
 
 import hashlib
 import logging
 
-from database import get_db
+from database import get_db, SessionLocal, engine
 from models import *
 from schemas import *
 from config import settings, IST, ist_now
@@ -17,9 +20,18 @@ from dependencies import verify_edge_node, verify_camera_access
 from state import continuity_tracker
 from websocket import manager
 from facial_recognition.version_bundle import ModelConfigVersionBundle
-from liveness import verify_server_liveness_and_image, compute_server_face_quality, spoof_is_corroborated
+from liveness import (
+    verify_server_liveness_and_image,
+    compute_server_face_quality,
+    spoof_is_corroborated,
+    classify_spoof_kinds,
+    crop_is_monochrome,
+    decode_image_b64,
+)
+import camera_quirks
 from utils import (
     resolve_detection_identity,
+    is_pending_unknown_identity,
     parse_gender,
     alert_meta_for_detection,
     build_face_log_payload,
@@ -47,7 +59,150 @@ def create_detection(
     about 20 database round trips; as an async function those ran on the event loop and stalled every
     camera stream, page and WebSocket until the save finished.
     """
+    return _save_detection(req, db, api_key)
+
+
+# "Was this sequence number of this camera already stored?" is asked for every event. The table has no index on the
+# sequence number, so asked bare it reads every row of the camera (about 17,000 for one busy camera, nearly ten seconds
+# on the hosted database, and it is asked by several cameras at once). A real repeat of an event carries the same
+# timestamp, so the question is asked only about rows near the event's own time, which the timestamp index answers in
+# a couple of milliseconds. A sequence number reused far from its first use (an edge that lost its counter) is no
+# longer reported as a duplicate; it is saved as the new event it is.
+SEQUENCE_DUPLICATE_WINDOW = timedelta(seconds=max(1.0, float(os.environ.get("SEQUENCE_DUPLICATE_WINDOW_SECONDS", "600"))))
+
+
+def _recent_colour_history(camera_id):
+    """(capture time, looked monochrome) for the camera's recent live faces, so a restart does not forget its colour."""
+    since = ist_now().replace(tzinfo=None) - timedelta(seconds=camera_quirks.WINDOW_SECONDS)
+    with SessionLocal() as db:
+        rows = db.query(Detection.timestamp, Detection.face_image).filter(
+            Detection.source == DataSource.live,
+            Detection.camera_id == camera_id,
+            Detection.timestamp >= since,
+            Detection.face_image.isnot(None),
+        ).order_by(Detection.timestamp.desc()).limit(camera_quirks.MIN_FACES * 2).all()
+    history = []
+    for stamp, image in rows:
+        crop = decode_image_b64(image)
+        if crop is not None and crop.size:
+            history.append((stamp.replace(tzinfo=IST).timestamp(), crop_is_monochrome(crop)))
+    return history
+
+
+def _naive_ist(stamp):
+    """The timestamp as the database stores it: IST wall-clock time without a zone."""
+    stamp = stamp.replace(tzinfo=IST) if stamp.tzinfo is None else stamp.astimezone(IST)
+    return stamp.replace(tzinfo=None)
+
+
+class _GroupContext:
+    """What the events of one camera in one batch have in common, so it is looked up once and not once per event.
+
+    With one of these, _save_detection does not write anything yet: it keeps the detections in the session and the rows
+    that point at them aside. _finish_group then saves the lot in a single transaction (see there)."""
+
+    def __init__(self):
+        self.acks = {}
+        self.cameras = {}
+        self.profiles = {}
+        self.stored_ids = set()        # event ids already in the database, or saved earlier in this group
+        self.stored_sequences = set()  # (device, camera, sequence) of the same
+        self.children = []             # provenance, alerts, audit rows: they point at a detection row
+        self.pending = []              # (detection, camera, profile, sync_info, inserted) awaiting the commit
+        self.answers = []              # answers of events already saved by an earlier _finish_group of this group
+        self.ack_event = {}            # id(ack) -> (ack, last event id to record on it)
+        self.skew_alert_cameras = set()
+        self.spoof_alert_cameras = set()
+
+
+def _prefetch_stored(db, group, ctx):
+    """Which events of the group (and which sequence numbers near them) the database already has: two cheap queries."""
+    columns = (Detection.event_id, Detection.device_id, Detection.camera_id, Detection.sequence_number)
+    ids = [r.event_id for r in group if r.event_id]
+    if ids:
+        for row in db.query(*columns).filter(Detection.event_id.in_(ids)).all():
+            ctx.stored_ids.add(row.event_id)
+            if row.sequence_number is not None:
+                ctx.stored_sequences.add((row.device_id, row.camera_id, row.sequence_number))
+    first = group[0]
+    seqs = [r.sequence_number for r in group if r.sequence_number is not None and r.device_id]
+    if seqs:
+        stamps = [_naive_ist(r.timestamp) for r in group]
+        rows = db.query(*columns).filter(
+            Detection.device_id == first.device_id,
+            Detection.camera_id == first.camera_id,
+            Detection.sequence_number.in_(seqs),
+            Detection.timestamp >= min(stamps) - SEQUENCE_DUPLICATE_WINDOW,
+            Detection.timestamp <= max(stamps) + SEQUENCE_DUPLICATE_WINDOW,
+        ).all()
+        for row in rows:
+            ctx.stored_sequences.add((row.device_id, row.camera_id, row.sequence_number))
+            if row.event_id:
+                ctx.stored_ids.add(row.event_id)
+
+
+def _after_commit(detection, camera, profile, sync_info, inserted, broadcast_kpis=True):
+    """What follows a saved detection: group unknown faces, tell the dashboards, build the answer for the edge."""
+    # Live unknown faces are grouped into "Unknown Person N" clusters straight away (in a background
+    # thread). This used to happen only on the RTSP worker's separate direct DB write, which stored
+    # every live detection twice.
+    if (
+        inserted
+        and detection.profile_id is None
+        and detection.embedding_vector is not None
+        and detection.status == DetectionStatus.unknown
+    ):
+        from routers.unregistered import schedule_unregistered_clustering
+        schedule_unregistered_clustering()
+
+    face_log = build_face_log_payload(detection, camera, profile)
+
+    # Broadcast face log directly (frontend expects detection fields at message.data).
+    # broadcast_sync hands the send to the event loop; this function runs in a worker thread.
+    manager.broadcast_sync("alerts", face_log)
+    if broadcast_kpis:
+        manager.broadcast_sync("kpis", {"refresh": True})
+
+    resp = DetectionResponse.model_validate(detection)
+    resp.sync_info = sync_info
+    resp.inserted = inserted
+    return resp
+
+
+def _finish_group(db, ctx):
+    """Save what the group has collected in one transaction; return the answers for the events saved.
+
+    Order matters: the provenance rows and the sequence acknowledgment point at detection rows through a plain column,
+    and SQLAlchemy does not order those writes, so the detections are flushed first and the rest added after them."""
+    if not ctx.pending:
+        return []
+    db.flush()
+    for row in ctx.children:
+        db.add(row)
+    ctx.children.clear()
+    for ack, event_id in ctx.ack_event.values():
+        ack.last_synced_event_id = event_id
+    ctx.ack_event.clear()
+    db.commit()
+    pending, ctx.pending = ctx.pending, []
+    answers = []
+    for detection, camera, profile, sync_info, inserted in pending:
+        try:
+            answers.append(_after_commit(detection, camera, profile, sync_info, inserted, broadcast_kpis=False))
+        except Exception as e:  # the row is saved; the edge's retry is answered "already stored"
+            logger.error(f"Saved detection {detection.event_id} but could not answer it: {e}")
+    manager.broadcast_sync("kpis", {"refresh": True})
+    return answers
+
+
+def _save_detection(req, db, api_key, ctx=None):
+    """The work of create_detection. With a _GroupContext the writes are held back for _finish_group (see there)."""
+    deferred = ctx is not None
     verify_camera_access(api_key, req.camera_id)
+
+    # Every commit would otherwise mark each loaded row stale, and the next attribute read goes back to the
+    # database for it: one more round trip (about 66 ms to a hosted database) each time. This function commits once.
+    db.expire_on_commit = False
 
     # Ensure timestamp is explicitly strictly IST naive wall-clock time for TIMESTAMP WITHOUT TIME ZONE
     if req.timestamp.tzinfo is None:
@@ -55,35 +210,54 @@ def create_detection(
     else:
         req_timestamp_ist = req.timestamp.astimezone(IST)
     naive_ist_timestamp = req_timestamp_ist.replace(tzinfo=None)
-    
+
     sync_info = None
     is_duplicate = False
     is_out_of_order = False
     is_gap_detected = False
     ack_to_update = None
+    event_already_stored = False
 
     if req.device_id and req.sequence_number is not None:
-        ack = db.query(SequenceAcknowledgment).filter(
-            SequenceAcknowledgment.device_id == req.device_id,
-            SequenceAcknowledgment.camera_id == req.camera_id
-        ).first()
-        
-        if not ack:
-            ack = SequenceAcknowledgment(
-                id=str(uuid.uuid4()),
-                device_id=req.device_id,
-                camera_id=req.camera_id,
-                last_acknowledged_sequence=0
+        ack = ctx.acks.get((req.device_id, req.camera_id)) if deferred else None
+        if ack is None:
+            ack = db.query(SequenceAcknowledgment).filter(
+                SequenceAcknowledgment.device_id == req.device_id,
+                SequenceAcknowledgment.camera_id == req.camera_id
+            ).first()
+
+            if not ack:
+                ack = SequenceAcknowledgment(
+                    id=str(uuid.uuid4()),
+                    device_id=req.device_id,
+                    camera_id=req.camera_id,
+                    last_acknowledged_sequence=0
+                )
+                db.add(ack)
+                db.flush()
+            if deferred:
+                ctx.acks[(req.device_id, req.camera_id)] = ack
+
+        if deferred:
+            # Answered from what _prefetch_stored found, plus the events this group has saved so far.
+            event_already_stored = bool(req.event_id) and req.event_id in ctx.stored_ids
+            dup_check = event_already_stored or (req.device_id, req.camera_id, req.sequence_number) in ctx.stored_sequences
+        else:
+            # One light query answers both questions (this sequence number seen before? this very event stored before?)
+            # and no longer pulls whole rows, thumbnails included, across the network just to test for existence.
+            same_sequence = and_(
+                Detection.device_id == req.device_id,
+                Detection.camera_id == req.camera_id,
+                Detection.sequence_number == req.sequence_number,
+                Detection.timestamp >= naive_ist_timestamp - SEQUENCE_DUPLICATE_WINDOW,
+                Detection.timestamp <= naive_ist_timestamp + SEQUENCE_DUPLICATE_WINDOW,
             )
-            db.add(ack)
-            db.flush()
-            
-        dup_check = db.query(Detection).filter(
-            Detection.device_id == req.device_id,
-            Detection.camera_id == req.camera_id,
-            Detection.sequence_number == req.sequence_number
-        ).first()
-        
+            dup_rows = db.query(Detection.id, Detection.event_id).filter(
+                or_(same_sequence, Detection.event_id == req.event_id) if req.event_id else same_sequence
+            ).limit(2).all()
+            dup_check = bool(dup_rows)
+            event_already_stored = bool(req.event_id) and any(r.event_id == req.event_id for r in dup_rows)
+
         if dup_check:
             is_duplicate = True
         elif req.sequence_number <= ack.last_acknowledged_sequence:
@@ -104,6 +278,24 @@ def create_detection(
             is_gap_detected=is_gap_detected
         )
 
+    if req.event_id and not (req.device_id and req.sequence_number is not None):
+        if deferred:
+            event_already_stored = req.event_id in ctx.stored_ids
+        else:
+            event_already_stored = db.query(Detection.id).filter(Detection.event_id == req.event_id).first() is not None
+
+    if event_already_stored:
+        # A retry of an event the server already stored (the edge gave up waiting for the answer, or the answer was
+        # lost). Answer from the stored row now: re-running the image checks below would cost a lot of processor time
+        # for a row that cannot be inserted again, and the retries of a slow period are what make it slower.
+        existing = db.query(Detection).filter(Detection.event_id == req.event_id).first()
+        if existing is not None:
+            logger.info(f"Detection {req.event_id} already exists (idempotent retry)")
+            resp = DetectionResponse.model_validate(existing)
+            resp.sync_info = sync_info
+            resp.inserted = False
+            return resp
+
     # Clock skew detection between edge node and server (R4)
     server_now = datetime.now(IST)
     clock_skew_seconds = round(abs((server_now - req_timestamp_ist).total_seconds()), 3)
@@ -118,7 +310,9 @@ def create_detection(
     # Removed python-level memory check to prevent race condition.
     # Duplicates are now handled atomically at the database level via IntegrityError.
 
-    camera = db.query(Camera).filter(Camera.id == req.camera_id).first()
+    camera = ctx.cameras.get(req.camera_id) if deferred else None
+    if camera is None:
+        camera = db.query(Camera).filter(Camera.id == req.camera_id).first()
     if not camera:
         camera = Camera(
             id=req.camera_id,
@@ -140,12 +334,25 @@ def create_detection(
         if updated_cam:
             db.commit()
             db.refresh(camera)
-        
+    if deferred:
+        ctx.cameras[req.camera_id] = camera
+
     profile_id = None
     profile = None
-    profile, profile_id, status = resolve_detection_identity(db, req.identity)
+    if deferred and req.identity in ctx.profiles:
+        profile, profile_id, status = ctx.profiles[req.identity]
+    else:
+        if deferred and ctx.pending and not is_pending_unknown_identity(req.identity):
+            # Looking up a named identity may create the profile and commit. Save what the group holds first, so that
+            # commit never takes the detections without the rows that belong to them.
+            ctx.answers.extend(_finish_group(db, ctx))
+        profile, profile_id, status = resolve_detection_identity(db, req.identity)
+        if deferred:
+            ctx.profiles[req.identity] = (profile, profile_id, status)
 
     if profile_id:
+        if deferred and ctx.pending:
+            db.flush()  # the lookup below must see this group's earlier detections (autoflush is off); no child rows yet
         previous = db.query(Detection).filter(
             Detection.profile_id == profile_id,
             Detection.timestamp < req_timestamp_ist,
@@ -205,7 +412,14 @@ def create_detection(
 
     # A lone weak heuristic (e.g. low saturation or glare in a bright room) is recorded in liveness_score but does not
     # flag the detection or raise an alert; only corroborated evidence does (see liveness.spoof_is_corroborated).
-    spoof_corroborated = spoof_is_corroborated(spoof_reason, is_spoof)
+    # On a camera whose ordinary faces often come out grey, "monochrome" is no evidence of a printout (camera_quirks).
+    untrusted_checks = camera_quirks.camera_colour.observe(
+        req.camera_id,
+        req_timestamp_ist.timestamp(),
+        "monochrome" in classify_spoof_kinds(spoof_reason),
+        loader=_recent_colour_history,
+    ) if bgr_decoded is not None else frozenset()
+    spoof_corroborated = spoof_is_corroborated(spoof_reason, is_spoof, untrusted_checks)
 
     # Status update: if a presentation attack is corroborated, flag detection
     if spoof_corroborated:
@@ -262,13 +476,21 @@ def create_detection(
     )
     
     from sqlalchemy.exc import IntegrityError
+    # Rows that point at the detection (provenance, alerts, audit): saved with it, or held back until _finish_group
+    # has flushed the detections.
+    add_child = ctx.children.append if deferred else db.add
     try:
         db.add(detection)
-        db.flush()
-        if ack_to_update is not None:
-            ack_to_update.last_synced_event_id = req.event_id
-        db.commit()
-        db.refresh(detection)
+        if deferred:
+            if ack_to_update is not None:
+                ctx.ack_event[id(ack_to_update)] = (ack_to_update, req.event_id)  # recorded by _finish_group
+        else:
+            db.flush()  # raises IntegrityError here when another request stored the same event_id first
+            if ack_to_update is not None:
+                # After the flush, never before: this column is a foreign key to the detection row, which must exist
+                # first. (Setting it earlier made the database refuse the UPDATE: SQLAlchemy does not order a plain
+                # column that points at another table.)
+                ack_to_update.last_synced_event_id = req.event_id
         inserted = True
 
         # Store Provenance Lineage Record
@@ -307,8 +529,7 @@ def create_detection(
             clock_source=clock_source,
             clock_skew_seconds=clock_skew_seconds,
         )
-        db.add(prov_record)
-        db.commit()
+        add_child(prov_record)
     except IntegrityError:
         db.rollback()
         # The event_id already exists. This handles concurrent duplicate submissions safely.
@@ -338,18 +559,22 @@ def create_detection(
                 reason=reason,
                 acknowledged=False,
             )
-            db.add(alert)
-            db.commit()
+            add_child(alert)
 
     # 2. Anti-Spoofing / Presentation Attack Alert & Audit Guard (Phase 9 R11)
     if spoof_corroborated:
         # One critical alert per camera per minute; every flagged detection and audit row is still kept.
-        recent_spoof_alert = db.query(Alert.id).filter(
-            Alert.camera_id == req.camera_id,
-            Alert.reason.ilike("Suspected Presentation Attack%"),
-            Alert.timestamp >= ist_now() - timedelta(seconds=60),
-        ).first()
+        if deferred and req.camera_id in ctx.spoof_alert_cameras:
+            recent_spoof_alert = True  # this group already raised one for the camera
+        else:
+            recent_spoof_alert = db.query(Alert.id).filter(
+                Alert.camera_id == req.camera_id,
+                Alert.reason.ilike("Suspected Presentation Attack%"),
+                Alert.timestamp >= ist_now() - timedelta(seconds=60),
+            ).first()
         if recent_spoof_alert is None:
+            if deferred:
+                ctx.spoof_alert_cameras.add(req.camera_id)
             spoof_alert = Alert(
                 id=str(uuid.uuid4()),
                 detection_id=detection.id,
@@ -360,7 +585,7 @@ def create_detection(
                 reason=f"Suspected Presentation Attack on camera '{req.camera_id}': {spoof_reason} (Liveness: {final_liveness:.2f})",
                 acknowledged=False,
             )
-            db.add(spoof_alert)
+            add_child(spoof_alert)
 
         # Record Security Audit Log warning for SOC / Forensic Review
         audit_entry = AuditLog(
@@ -382,8 +607,7 @@ def create_detection(
                 "status": "flagged",
             }),
         )
-        db.add(audit_entry)
-        db.commit()
+        add_child(audit_entry)
     elif not is_spoof and 0.0 < (detection.liveness_score or 0.0) < settings.liveness_alert_threshold:
         live_val = detection.liveness_score or 0.0
         spoof_alert = Alert(
@@ -396,20 +620,24 @@ def create_detection(
             reason=f"Suspected Presentation Attack / Fake Clone on camera '{req.camera_id}' (Liveness: {live_val:.2f} < {settings.liveness_alert_threshold:.2f})",
             acknowledged=False,
         )
-        db.add(spoof_alert)
-        db.commit()
+        add_child(spoof_alert)
 
     # 3. Stream Freshness & Anti-Replay Alert Guard (skip idempotent outbox retries; debounce per camera)
     time_diff_seconds = (datetime.now(IST) - req_timestamp_ist).total_seconds()
     is_historical_sync = bool(req.device_id and req.sequence_number is not None and (is_out_of_order or is_duplicate))
     if inserted and time_diff_seconds > settings.max_stream_latency_seconds and not is_historical_sync:
         cooldown_cutoff = ist_now() - timedelta(seconds=300)
-        recent_skew = db.query(Alert.id).filter(
-            Alert.camera_id == req.camera_id,
-            Alert.reason.ilike("Stream Timestamp Skew%"),
-            Alert.timestamp >= cooldown_cutoff,
-        ).first()
+        if deferred and req.camera_id in ctx.skew_alert_cameras:
+            recent_skew = True  # this group already raised one for the camera
+        else:
+            recent_skew = db.query(Alert.id).filter(
+                Alert.camera_id == req.camera_id,
+                Alert.reason.ilike("Stream Timestamp Skew%"),
+                Alert.timestamp >= cooldown_cutoff,
+            ).first()
         if recent_skew is None:
+            if deferred:
+                ctx.skew_alert_cameras.add(req.camera_id)
             replay_alert = Alert(
                 id=str(uuid.uuid4()),
                 detection_id=detection.id,
@@ -420,67 +648,112 @@ def create_detection(
                 reason=f"Stream Timestamp Skew / Suspected Replay on camera '{req.camera_id}': timestamp is {int(time_diff_seconds)}s in the past",
                 acknowledged=False,
             )
-            db.add(replay_alert)
-            db.commit()
+            add_child(replay_alert)
 
     # PPE violation alert (only when a PPE rule applied and an item was positively missing; with cooldown)
     if inserted and detection.ppe_compliant is False:
         from ppe_alerts import build_ppe_violation_alert
         ppe_alert = build_ppe_violation_alert(detection, req.camera_id, detection.source)
         if ppe_alert is not None:
-            db.add(ppe_alert)
-            db.commit()
+            add_child(ppe_alert)
 
-    # Live unknown faces are grouped into "Unknown Person N" clusters straight away (in a background
-    # thread). This used to happen only on the RTSP worker's separate direct DB write, which stored
-    # every live detection twice.
-    if (
-        inserted
-        and detection.profile_id is None
-        and detection.embedding_vector is not None
-        and detection.status == DetectionStatus.unknown
-    ):
-        from routers.unregistered import schedule_unregistered_clustering
-        schedule_unregistered_clustering()
+    if deferred:
+        # Held back: _finish_group saves the whole group in one transaction. Remember that this event is now taken.
+        if req.event_id:
+            ctx.stored_ids.add(req.event_id)
+        if req.device_id and req.sequence_number is not None:
+            ctx.stored_sequences.add((req.device_id, req.camera_id, req.sequence_number))
+        ctx.pending.append((detection, camera, profile, sync_info, inserted))
+        return None
 
-    face_log = build_face_log_payload(detection, camera, profile)
-
-    # Broadcast face log directly (frontend expects detection fields at message.data).
-    # broadcast_sync hands the send to the event loop; this function runs in a worker thread.
-    manager.broadcast_sync("alerts", face_log)
-    manager.broadcast_sync("kpis", {"refresh": True})
-
-    resp = DetectionResponse.model_validate(detection)
-    resp.sync_info = sync_info
-    resp.inserted = inserted
-    return resp
+    # One commit for the detection, its provenance record and every alert: this used to be up to five commits, each
+    # followed by a re-read of the rows, and about 20 round trips to the database in total for a single detection.
+    db.commit()
+    return _after_commit(detection, camera, profile, sync_info, inserted)
 
 
 
+
+
+# Saving one detection costs several round trips to the database, and a hosted database is tens of milliseconds
+# away, so a batch saved one event after another takes seconds. Cameras are independent of each other, so a batch is
+# split by camera and the cameras are saved side by side, each on a database session of its own. Events of one camera
+# stay in order (their sequence numbers must be acknowledged in order). Set INGEST_BATCH_WORKERS=1 to go back to
+# strictly one at a time.
+_INGEST_WORKERS = max(1, min(16, int(os.environ.get("INGEST_BATCH_WORKERS", "8"))))
+_INGEST_POOL = ThreadPoolExecutor(max_workers=_INGEST_WORKERS, thread_name_prefix="ingest-batch")
+
+
+def _save_events_one_by_one(session, group, edge_id):
+    """The careful way: every event is its own transaction, and a failed event is skipped without poisoning the rest."""
+    saved = []
+    for req in group:
+        try:
+            saved.append(_save_detection(req, session, edge_id))
+        except Exception as e:
+            logger.error(f"Failed to process event in batch {req.event_id}: {e}")
+            try:
+                session.rollback()  # a failed statement leaves the transaction unusable for the next event
+            except Exception:
+                pass
+    return saved
+
+
+def _ingest_camera_group(group, edge_id):
+    """Save one camera's events in order, all in one transaction on one database connection.
+
+    A hosted database is tens of milliseconds away and every statement waits for its answer, so what counts is the
+    number of round trips. One transaction per event cost about twelve of them each; the group as a whole needs about
+    ten, however many events it holds. If anything in the group fails, nothing of it is kept and the events are saved
+    again one by one (the careful way), so one bad event still cannot take the others down with it."""
+    with engine.connect() as conn:
+        with SessionLocal(bind=conn) as session:
+            session.expire_on_commit = False
+            ctx = _GroupContext()
+            try:
+                _prefetch_stored(session, group, ctx)
+                saved = []
+                for req in group:
+                    early = _save_detection(req, session, edge_id, ctx)
+                    if early is not None:
+                        saved.append(early)  # answered without saving: this event was already stored
+                saved.extend(ctx.answers)
+                ctx.answers = []
+                saved.extend(_finish_group(session, ctx))
+                return saved
+            except Exception as e:
+                logger.warning(f"Saving {len(group)} events of one camera together failed ({e}); saving them one by one")
+                try:
+                    session.rollback()
+                except Exception:
+                    pass
+            return _save_events_one_by_one(session, group, edge_id)
 
 
 @router.post("/api/detections/batch", response_model=List[DetectionResponse])
 def create_detections_batch(
     reqs: DetectionBatchRequest,
-    db: Session = Depends(get_db),
     edge_id: str = Depends(verify_edge_node)
 ):
     """
-    Ingest a batch of detections efficiently (in a worker thread, like create_detection).
+    Ingest a batch of detections (in a worker thread, like create_detection).
+
+    The answer lists the events that were saved; the edge retries any event that is missing from it.
     """
-    responses = []
+    groups = {}
     for req in reqs.detections:
-        try:
-            resp = create_detection(req, db, edge_id)
-            responses.append(resp)
-        except Exception as e:
-            logger.error(f"Failed to process event in batch {req.event_id}: {e}")
-            # If one fails, we can just skip it or handle it. 
-            # In a real batch we might return partial success or 207 Multi-Status.
-            # But here we'll just ignore failed ones from the response to let edge retry them?
-            # Actually edge retries everything not returned? Edge expects 200 OK.
-            pass
-            
+        groups.setdefault((req.device_id, req.camera_id), []).append(req)
+
+    if len(groups) <= 1 or _INGEST_WORKERS == 1:
+        responses = []
+        for group in groups.values():
+            responses.extend(_ingest_camera_group(group, edge_id))
+        return responses
+
+    futures = [_INGEST_POOL.submit(_ingest_camera_group, group, edge_id) for group in groups.values()]
+    responses = []
+    for fut in futures:
+        responses.extend(fut.result())
     return responses
 
 

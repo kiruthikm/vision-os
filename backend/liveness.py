@@ -11,7 +11,7 @@ Provides multi-domain forensic checks on face thumbnails/crops:
 import base64
 import logging
 import os
-from typing import Optional, Set, Tuple
+from typing import Iterable, Optional, Set, Tuple
 import cv2
 import numpy as np
 from config import settings
@@ -36,6 +36,26 @@ def decode_image_b64(img_b64: Optional[str]) -> Optional[np.ndarray]:
     except Exception as exc:
         logger.debug("Failed to decode base64 face image: %s", exc)
         return None
+
+
+def monochrome_by_saturation(s_mean: float, s_std: float, cr_std: float, cb_std: float) -> bool:
+    """The "genuinely grey crop" test, in one place: low mean saturation, together with a narrow colour spread.
+
+    Low Cr/Cb spread alone is normal for a small, smooth skin-tone crop (live data: all 177 false "monochrome" flags had
+    mean saturation ~75), so it only counts together with low saturation."""
+    return s_mean < 25.0 and ((cr_std < 2.5 and cb_std < 2.5) or s_std < 6.0)
+
+
+def crop_is_monochrome(bgr: np.ndarray) -> bool:
+    """Whether a decoded face crop passes the monochrome test (the same test verify_server_liveness_and_image applies)."""
+    try:
+        ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
+        s_chan = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)[:, :, 1]
+        return monochrome_by_saturation(
+            float(np.mean(s_chan)), float(np.std(s_chan)), float(np.std(ycrcb[:, :, 1])), float(np.std(ycrcb[:, :, 2]))
+        )
+    except Exception:
+        return False
 
 
 def verify_server_liveness_and_image(
@@ -72,10 +92,8 @@ def verify_server_liveness_and_image(
         s_std = float(np.std(s_chan))
         s_mean = float(np.mean(s_chan))
 
-        # Check for monochrome print or severely desaturated paper copy
-        # Genuinely grey means low SATURATION. Low Cr/Cb spread alone is normal for a small, smooth skin-tone crop
-        # (live data: all 177 false "monochrome" flags had mean saturation ~75), so it only counts together with it.
-        is_monochrome = s_mean < 25.0 and ((cr_std < 2.5 and cb_std < 2.5) or s_std < 6.0)
+        # Check for monochrome print or severely desaturated paper copy (see monochrome_by_saturation)
+        is_monochrome = monochrome_by_saturation(s_mean, s_std, cr_std, cb_std)
         if is_monochrome:
             chroma_score = 0.08
         else:
@@ -214,11 +232,14 @@ def classify_spoof_kinds(reason: Optional[str]) -> Set[str]:
     return {kind for kind, needle in _KIND_KEYWORDS if needle in text}
 
 
-def spoof_is_corroborated(reason: Optional[str], is_spoof: bool = True) -> bool:
-    """True when a spoof verdict has enough independent evidence to flag the detection and alert."""
+def spoof_is_corroborated(reason: Optional[str], is_spoof: bool = True, ignore_kinds: Iterable[str] = ()) -> bool:
+    """True when a spoof verdict has enough independent evidence to flag the detection and alert.
+
+    `ignore_kinds` lists heuristics that are known to misfire on this camera (see camera_quirks): they are left out, so
+    only the other evidence counts."""
     if not is_spoof:
         return False
-    kinds = classify_spoof_kinds(reason)
+    kinds = classify_spoof_kinds(reason) - set(ignore_kinds)
     if kinds & _STRONG_ALONE:
         return True
     return len(kinds) >= SPOOF_MIN_CORROBORATING_KINDS
