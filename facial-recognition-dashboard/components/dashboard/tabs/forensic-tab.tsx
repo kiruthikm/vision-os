@@ -4,7 +4,6 @@ import { useRef, useState, useMemo, useEffect } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import {
   fetchCameras,
-  fetchMovementNetwork,
   fetchTrajectory,
   runForensicSearch,
   fetchProfiles,
@@ -18,30 +17,21 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { FaceTile } from '@/components/dashboard/shared'
-import { formatTime, parseDateSafe, toLocalInput } from '@/lib/format'
+import { formatShortDateTime, formatTime, parseDateSafe, toLocalInput } from '@/lib/format'
+import { DEFAULT_OPTIONS, type MovementOptions } from '@/lib/forensic-movement'
 import { cn } from '@/lib/utils'
 import type { ForensicMatch, Gender } from '@/lib/types'
 import {
-  ImageUp, ArrowRight, ScanSearch, UploadCloud, X, History, Activity, MonitorPlay, RotateCcw, Check, ChevronDown, Search,
+  ImageUp, ScanSearch, UploadCloud, X, RotateCcw, Check, ChevronDown, Search,
   Film, Lock, Unlock, Clock, UserCheck, Sparkles, User
 } from 'lucide-react'
 import { WidgetBoundary } from '@/components/ui/widget-boundary'
+import { ForensicMovement } from './forensic-movement'
 
 // --- Normalization ---
 function formatPercentage(val: number): string {
   if (val > 1) return val.toFixed(1) + '%'
   return (val * 100).toFixed(1) + '%'
-}
-
-function formatDuration(ms: number): string {
-  const totalSecs = Math.floor(ms / 1000)
-  const hours = Math.floor(totalSecs / 3600)
-  const mins = Math.floor((totalSecs % 3600) / 60)
-  const secs = totalSecs % 60
-  
-  if (hours > 0) return `${hours}h ${mins}m ${secs}s`
-  if (mins > 0) return `${mins}m ${secs}s`
-  return `${secs}s`
 }
 
 function Dropzone({
@@ -158,10 +148,8 @@ function toLocalDatetimeString(isoOrDate: string | Date | undefined): string {
 
 function getRangeDates(range: string) {
   const now = new Date()
-  const from = new Date()
-  if (range === '1h') from.setHours(now.getHours() - 1)
-  else if (range === '6h') from.setHours(now.getHours() - 6)
-  else if (range === '24h') from.setHours(now.getHours() - 24)
+  const hours = range === '1h' ? 1 : range === '6h' ? 6 : range === '24h' ? 24 : 0
+  const from = new Date(now.getTime() - hours * 3600_000)
   return { from: toLocalInput(from), to: toLocalInput(now) }
 }
 
@@ -180,7 +168,6 @@ export interface ClipVectorItem {
 
 export function ForensicTab() {
   const { data: cameras = [] } = useQuery({ queryKey: ['cameras'], queryFn: fetchCameras })
-  const { data: networkData } = useQuery({ queryKey: ['movement-network'], queryFn: fetchMovementNetwork })
   // Wrapped: passing the fetchers directly made React Query hand its context object in as `mode`,
   // which requested ?mode=[object Object].
   const { data: profiles = [] } = useQuery({ queryKey: ['profiles'], queryFn: () => fetchProfiles() })
@@ -215,17 +202,22 @@ export function ForensicTab() {
 
   // Right Panel State
   const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null)
-  const [activeEventIndex, setActiveEventIndex] = useState<number | null>(null)
-  
+  const [movementOptions, setMovementOptions] = useState<MovementOptions>(DEFAULT_OPTIONS)
+  /** Window and filters the current results were searched with; the movement path uses exactly these. */
+  const [activeQuery, setActiveQuery] = useState<{ from: string; to: string; cameraIds?: string[]; gender?: Gender } | null>(null)
+
   const selectedMatch = useMemo(() => {
     if (!search.data) return null;
     return search.data.find(m => m.profileId === selectedMatchId) || search.data[0] || null;
   }, [search.data, selectedMatchId])
-  
-  const { data: trajectory } = useQuery({
-    queryKey: ['trajectory', selectedMatch?.profileId],
-    queryFn: () => selectedMatch?.profileId ? fetchTrajectory(selectedMatch.profileId) : null,
-    enabled: !!selectedMatch?.profileId,
+
+  // The path used to ignore the window, cameras and gender chosen on the left and always showed the last 24 hours.
+  const { data: trajectory, isLoading: trajectoryLoading } = useQuery({
+    queryKey: ['trajectory', selectedMatch?.profileId, activeQuery],
+    queryFn: () => selectedMatch?.profileId && activeQuery
+      ? fetchTrajectory(selectedMatch.profileId, { from: activeQuery.from, to: activeQuery.to, cameraIds: activeQuery.cameraIds, gender: activeQuery.gender })
+      : null,
+    enabled: !!selectedMatch?.profileId && !!activeQuery,
   })
 
   // Close dropdown on outside click
@@ -248,12 +240,6 @@ export function ForensicTab() {
     }
   }, [timeRange, isTimeLocked])
   
-  useEffect(() => {
-    if (search.data && search.data.length > 0 && !selectedMatchId) {
-      setSelectedMatchId(search.data[0].profileId || null)
-    }
-  }, [search.data, selectedMatchId])
-
   function toggleCamera(id: string) {
     if (id === 'all') { setSelectedCameras([]); return }
     setSelectedCameras((prev) => prev.includes(id) ? prev.filter((c) => c !== id) : [...prev, id])
@@ -270,7 +256,40 @@ export function ForensicTab() {
     setGender('all')
     search.reset()
     setSelectedMatchId(null)
-    setActiveEventIndex(null)
+    setActiveQuery(null)
+  }
+
+  function runSearch() {
+    if (searchSource === 'probe' && !file) return
+    if ((searchSource === 'known' || searchSource === 'clip') && !selectedKnownVectorId) return
+
+    // A relative window ("Last 24h") means "up to now". It used to be fixed when the page opened, so a tab left open
+    // for hours kept searching a window that ended hours ago and missed everything since.
+    let from = dateFrom
+    let to = dateTo
+    if (timeRange !== 'custom' && !isTimeLocked) {
+      const fresh = getRangeDates(timeRange)
+      from = fresh.from
+      to = fresh.to
+      setDateFrom(from)
+      setDateTo(to)
+    }
+    const query = {
+      from,
+      to,
+      cameraIds: selectedCameras.length > 0 ? selectedCameras : undefined,
+      gender: gender === 'all' ? undefined : gender,
+    }
+    setActiveQuery({ from, to, cameraIds: query.cameraIds, gender: query.gender })
+    search.mutate(
+      {
+        imageFile: searchSource === 'probe' ? (file || undefined) : undefined,
+        profileId: (searchSource === 'known' || searchSource === 'clip') ? (selectedKnownVectorId || undefined) : undefined,
+        ...query,
+      },
+      // Results from an earlier search must not leave a stale candidate selected.
+      { onSuccess: (matches) => setSelectedMatchId(matches[0]?.profileId ?? null) },
+    )
   }
 
   // Clip recognized vectors aggregation
@@ -411,10 +430,12 @@ export function ForensicTab() {
     }
   }
 
+  // `embeddingCount` is how many face vectors the person was enrolled with, not how often they were detected
+  // (the list used to label it "detections", so 193 enrolled photos read as 193 sightings).
   const knownVectors = useMemo(() => {
     return [
-      ...profiles.map(p => ({ id: p.id, name: p.name, type: 'profile', detections: p.embeddingCount, lastSeen: p.lastSeen })),
-      ...unregistered.map(u => ({ id: u.id, name: u.displayName, type: 'unregistered', detections: u.captureCount, lastSeen: u.lastSeen }))
+      ...profiles.map(p => ({ id: p.id, name: p.name, type: 'profile', detail: `${p.embeddingCount} enrolled ${p.embeddingCount === 1 ? 'vector' : 'vectors'}`, lastSeen: p.lastSeen })),
+      ...unregistered.map(u => ({ id: u.id, name: u.displayName, type: 'unregistered', detail: `${u.captureCount} ${u.captureCount === 1 ? 'sighting' : 'sightings'}`, lastSeen: u.lastSeen }))
     ]
   }, [profiles, unregistered])
 
@@ -427,70 +448,6 @@ export function ForensicTab() {
   }, [knownVectors, vectorSearchQuery])
 
   const selectedKnownVector = useMemo(() => knownVectors.find(v => v.id === selectedKnownVectorId), [knownVectors, selectedKnownVectorId])
-
-  // --- Network Layout logic ---
-  const nodes = useMemo(() => {
-    const topologyCameras = cameras.length > 0 ? cameras : []
-    return topologyCameras.map((c, i) => {
-      const angle = (i / Math.max(1, topologyCameras.length)) * 2 * Math.PI - Math.PI / 2
-      const radius = 220
-      return { id: c.id, name: c.name, x: 400 + radius * Math.cos(angle), y: 300 + radius * Math.sin(angle) }
-    })
-  }, [cameras])
-  
-  const getNodePos = (id: string) => nodes.find(n => n.id === id) || { x: 400, y: 300 }
-
-  // --- Event Aggregation ---
-  type AggregatedEvent = { type: 'first' | 'transition' | 'last', timestamp: string, fromCamera?: string, toCamera: string, elapsedMs?: number, confidence: number }
-  const aggregatedEvents: AggregatedEvent[] = useMemo(() => {
-    if (!trajectory?.path || trajectory.path.length === 0) return []
-    const path = trajectory.path
-    if (path.length === 1) {
-      return [
-        { type: 'first', timestamp: path[0].timestamp, toCamera: path[0].cameraId, confidence: path[0].confidence },
-        { type: 'last', timestamp: path[0].timestamp, toCamera: path[0].cameraId, confidence: path[0].confidence }
-      ]
-    }
-
-    const events: AggregatedEvent[] = []
-    
-    events.push({
-      type: 'first',
-      timestamp: path[0].timestamp,
-      toCamera: path[0].cameraId,
-      confidence: path[0].confidence
-    })
-
-    let currentCam = path[0].cameraId
-    let currentCamStartTime = new Date(path[0].timestamp).getTime()
-
-    for (let i = 1; i < path.length; i++) {
-      const node = path[i]
-      if (node.cameraId !== currentCam) {
-        const nodeTime = new Date(node.timestamp).getTime()
-        events.push({
-          type: 'transition',
-          timestamp: node.timestamp,
-          fromCamera: currentCam,
-          toCamera: node.cameraId,
-          elapsedMs: nodeTime - currentCamStartTime,
-          confidence: node.confidence
-        })
-        currentCam = node.cameraId
-        currentCamStartTime = nodeTime
-      }
-    }
-
-    const lastNode = path[path.length - 1]
-    events.push({
-      type: 'last',
-      timestamp: lastNode.timestamp,
-      toCamera: lastNode.cameraId,
-      confidence: lastNode.confidence
-    })
-
-    return events
-  }, [trajectory])
 
   return (
     <div className="flex h-[calc(100vh-140px)] gap-4 overflow-hidden">
@@ -786,7 +743,7 @@ export function ForensicTab() {
                             >
                               <span className="text-xs font-medium text-foreground">{v.name}</span>
                               <span className="text-[10px] font-mono text-muted-foreground truncate w-full">{v.id}</span>
-                              <span className="text-[10px] text-muted-foreground mt-0.5">{v.detections} detections</span>
+                              <span className="text-[10px] text-muted-foreground mt-0.5">{v.detail}</span>
                             </button>
                           ))
                         )}
@@ -800,7 +757,7 @@ export function ForensicTab() {
                     </button>
                     <span className="text-xs font-medium text-foreground block mb-1 uppercase tracking-wider">{selectedKnownVector.name}</span>
                     <span className="text-[10px] font-mono text-muted-foreground truncate w-[90%] block">Vector: {selectedKnownVector.id}</span>
-                    <span className="text-[10px] text-muted-foreground mt-1 block">{selectedKnownVector.detections} detections</span>
+                    <span className="text-[10px] text-muted-foreground mt-1 block">{selectedKnownVector.detail}</span>
                   </div>
                 )}
               </div>
@@ -910,19 +867,7 @@ export function ForensicTab() {
 
             <div className="pt-2 flex flex-col gap-2 border-t border-border/50">
               <Button
-                onClick={() => {
-                  if (searchSource === 'probe' && !file) return
-                  if ((searchSource === 'known' || searchSource === 'clip') && !selectedKnownVectorId) return
-                  
-                  search.mutate({
-                    imageFile: searchSource === 'probe' ? (file || undefined) : undefined,
-                    profileId: (searchSource === 'known' || searchSource === 'clip') ? (selectedKnownVectorId || undefined) : undefined,
-                    from: dateFrom,
-                    to: dateTo,
-                    cameraIds: selectedCameras.length > 0 ? selectedCameras : undefined,
-                    gender: gender === 'all' ? undefined : gender,
-                  })
-                }}
+                onClick={runSearch}
                 disabled={(searchSource === 'probe' && !file) || ((searchSource === 'known' || searchSource === 'clip') && !selectedKnownVectorId) || search.isPending}
                 className="w-full bg-info hover:bg-info/90 text-info-foreground shadow-[0_0_15px_color-mix(in_oklch,var(--color-info)_30%,transparent)]"
               >
@@ -991,11 +936,11 @@ export function ForensicTab() {
                     <select 
                       className="appearance-none bg-background border border-border rounded-md text-xs pl-3 pr-8 py-1.5 focus:outline-none focus:ring-1 focus:ring-info font-mono"
                       value={selectedMatchId || ''}
-                      onChange={(e) => { setSelectedMatchId(e.target.value); setActiveEventIndex(null) }}
+                      onChange={(e) => setSelectedMatchId(e.target.value)}
                     >
                       {search.data.map(m => (
                         <option key={m.profileId} value={m.profileId || ''}>
-                          {m.profileName} · {formatPercentage(m.cosineSimilarity)} · {m.cameraName}
+                          {[m.profileName, formatPercentage(m.cosineSimilarity), m.cameraName].filter(Boolean).join(' · ')}
                         </option>
                       ))}
                     </select>
@@ -1020,199 +965,42 @@ export function ForensicTab() {
                       </div>
                       <div className="flex flex-col">
                         <span className="text-[10px] uppercase text-muted-foreground tracking-wider">First Detected</span>
-                        <span className="text-sm font-mono text-foreground">{trajectory?.path && trajectory.path.length > 0 ? formatTime(trajectory.path[0].timestamp) : '--:--'}</span>
+                        <span className="text-sm font-mono text-foreground">{trajectory?.path && trajectory.path.length > 0 ? formatShortDateTime(trajectory.path[0].timestamp) : trajectoryLoading ? '…' : '—'}</span>
                       </div>
                       <div className="flex flex-col">
                         <span className="text-[10px] uppercase text-muted-foreground tracking-wider">Last Detected</span>
-                        <span className="text-sm font-mono text-foreground">{trajectory?.path && trajectory.path.length > 0 ? formatTime(trajectory.path[trajectory.path.length-1].timestamp) : '--:--'}</span>
+                        <span className="text-sm font-mono text-foreground">{trajectory?.path && trajectory.path.length > 0 ? formatShortDateTime(trajectory.path[trajectory.path.length-1].timestamp) : trajectoryLoading ? '…' : '—'}</span>
                       </div>
                       <div className="flex flex-col">
                         <span className="text-[10px] uppercase text-muted-foreground tracking-wider">Cameras Visited</span>
-                        <span className="text-sm font-mono text-foreground">{trajectory?.path ? new Set(trajectory.path.map(p => p.cameraId)).size : 0}</span>
+                        <span className="text-sm font-mono text-foreground">{trajectory?.path ? new Set(trajectory.path.map(p => p.cameraId)).size : trajectoryLoading ? '…' : '—'}</span>
                       </div>
                       <div className="flex flex-col">
-                        <span className="text-[10px] uppercase text-muted-foreground tracking-wider">Detections</span>
-                        <span className="text-sm font-mono text-foreground">{trajectory?.path ? trajectory.path.length : 0}</span>
+                        <span className="text-[10px] uppercase text-muted-foreground tracking-wider">Sightings</span>
+                        <span className="text-sm font-mono text-foreground">{trajectory ? trajectory.totalSightings.toLocaleString() : trajectoryLoading ? '…' : '—'}</span>
                       </div>
                     </div>
                   </div>
                 )}
 
-                <div className="flex-1 grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-4 min-h-[400px]">
-                  
-                  <div className="flex flex-col gap-4 min-w-0">
-                    
-                    {/* Network Graph */}
-                    <div className="flex-1 border border-border/60 bg-card/30 rounded-lg flex flex-col relative overflow-hidden min-h-[300px]">
-                      <div className="absolute top-3 left-4 z-10">
-                        <h3 className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-1.5">
-                          <MonitorPlay className="size-3.5" /> Camera Movement Network
-                        </h3>
-                      </div>
-                      
-                      <div className="flex-1 relative w-full h-full">
-                        <svg viewBox="0 0 800 600" className="absolute inset-0 w-full h-full" preserveAspectRatio="xMidYMid meet">
-                          {networkData?.edges.map((edge, i) => {
-                            const start = getNodePos(edge.fromCameraId)
-                            const end = getNodePos(edge.toCameraId)
-                            return (
-                              <line key={`bg-${i}`} x1={start.x} y1={start.y} x2={end.x} y2={end.y} stroke="var(--muted)" strokeWidth="1" strokeDasharray="4 4" opacity={0.3} />
-                            )
-                          })}
-
-                          {/* Foreground Edges based on aggregated events */}
-                          {aggregatedEvents.map((ev, i) => {
-                            if (ev.type !== 'transition' || !ev.fromCamera) return null;
-                            const start = getNodePos(ev.fromCamera)
-                            const end = getNodePos(ev.toCamera)
-                            const isActive = activeEventIndex === i;
-                            return (
-                              <g key={`path-${i}`}>
-                                <line 
-                                  x1={start.x} y1={start.y} x2={end.x} y2={end.y}
-                                  stroke={isActive ? "var(--color-info)" : "var(--color-info)"} 
-                                  strokeWidth={isActive ? 3 : 2} opacity={isActive ? 1 : 0.6}
-                                  markerEnd="url(#arrow)"
-                                />
-                              </g>
-                            )
-                          })}
-
-                          <defs>
-                            <marker id="arrow" viewBox="0 0 10 10" refX="25" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--color-info)" />
-                            </marker>
-                          </defs>
-
-                          {nodes.map(n => {
-                            const eventIndices = aggregatedEvents.reduce((acc: number[], ev, idx) => (ev.toCamera === n.id || ev.fromCamera === n.id) ? [...acc, idx] : acc, [])
-                            const inPath = eventIndices.length > 0;
-                            const isActive = activeEventIndex !== null && eventIndices.includes(activeEventIndex);
-                            return (
-                              <g 
-                                key={n.id} 
-                                transform={`translate(${n.x}, ${n.y})`}
-                                className={cn("transition-all duration-300 cursor-pointer", isActive ? "scale-110" : "")}
-                                onClick={() => { if (inPath) setActiveEventIndex(eventIndices[0]) }}
-                              >
-                                <circle 
-                                  r={16} 
-                                  fill={isActive ? "var(--color-info)" : inPath ? "color-mix(in oklch, var(--color-info) 20%, var(--card))" : "var(--card)"}
-                                  stroke={isActive ? "var(--background)" : inPath ? "var(--color-info)" : "var(--border)"}
-                                  strokeWidth={2}
-                                />
-                                <text y={28} textAnchor="middle" className={cn("text-[10px] font-mono", isActive ? "fill-info font-bold" : inPath ? "fill-foreground" : "fill-muted-foreground")}>
-                                  {n.id}
-                                </text>
-                              </g>
-                            )
-                          })}
-                        </svg>
-                      </div>
-                    </div>
-
-                    {/* Timeline */}
-                    <div className="border border-border/60 bg-card/30 rounded-lg p-4 pb-6 flex flex-col gap-3 shrink-0">
-                      <h3 className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-1.5">
-                        <History className="size-3.5" /> Movement Timeline
-                      </h3>
-                      
-                      <div className="relative h-12 w-full mt-2">
-                        <div className="absolute top-1/2 left-4 right-4 h-0.5 bg-border -translate-y-1/2 rounded-full" />
-                        
-                        {aggregatedEvents.map((ev, i) => {
-                          const pos = aggregatedEvents.length > 1 ? (i / (aggregatedEvents.length - 1)) * 100 : 50;
-                          const isActive = activeEventIndex === i;
-                          return (
-                            <div 
-                              key={`tl-${i}`}
-                              className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 flex flex-col items-center cursor-pointer group"
-                              style={{ left: `calc(1rem + (100% - 2rem) * ${pos / 100})` }}
-                              onClick={() => setActiveEventIndex(i)}
-                            >
-                              <div className={cn("size-3 rounded-full border-2 transition-all duration-200 z-10", isActive ? "bg-info border-background scale-125 ring-2 ring-info/30" : "bg-card border-info group-hover:bg-info/30")} />
-                              <div className={cn("absolute top-4 flex flex-col items-center whitespace-nowrap transition-colors", isActive ? "text-info" : "text-muted-foreground group-hover:text-foreground")}>
-                                <span className="text-[9px] font-mono">{formatTime(ev.timestamp)}</span>
-                                <span className="text-[9px] font-medium">{ev.toCamera}</span>
-                              </div>
-                            </div>
-                          )
-                        })}
-                        {!aggregatedEvents.length && (
-                          <div className="absolute inset-0 flex items-center justify-center">
-                            <span className="text-xs text-muted-foreground">No timeline events</span>
-                          </div>
-                        )}
-                      </div>
-                    </div>
+                {trajectoryLoading ? (
+                  <div className="flex-1 flex items-center justify-center rounded-lg border border-border/60 bg-card/30 p-10 text-xs text-muted-foreground animate-pulse">
+                    Loading movement path…
                   </div>
-
-                  {/* Event Log */}
-                  <div className="border border-border/60 bg-card/30 rounded-lg flex flex-col overflow-hidden">
-                    <div className="p-3 border-b border-border/60 bg-card/50">
-                      <h3 className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-1.5">
-                        <Activity className="size-3.5" /> Event Log
-                      </h3>
-                    </div>
-                    
-                    <div className="flex-1 overflow-y-auto p-3 flex flex-col gap-1">
-                      {aggregatedEvents.length > 0 ? aggregatedEvents.map((ev, i) => {
-                        const isActive = activeEventIndex === i;
-                        const isLast = i === aggregatedEvents.length - 1;
-                        return (
-                          <div 
-                            key={`ev-${i}`}
-                            className={cn(
-                              "relative flex gap-3 p-3 rounded-md transition-colors cursor-pointer border border-transparent",
-                              isActive ? "bg-info/10 border-info/20" : "hover:bg-muted/50"
-                            )}
-                            onClick={() => setActiveEventIndex(i)}
-                          >
-                            {!isLast && (
-                              <div className={cn("absolute left-[17px] top-[26px] bottom-[-12px] w-px", isActive ? "bg-info/50" : "bg-border")} />
-                            )}
-                            <div className={cn("mt-1.5 size-2.5 rounded-full shrink-0 z-10", isActive ? "bg-info shadow-[0_0_8px_var(--color-info)]" : "bg-muted-foreground")} />
-                            
-                            <div className="flex flex-col min-w-0 w-full">
-                              <div className="flex items-center gap-2">
-                                <span className={cn("font-mono text-xs", isActive ? "text-foreground font-semibold" : "text-muted-foreground")}>
-                                  {formatTime(ev.timestamp)}
-                                </span>
-                              </div>
-                              
-                              <p className="text-[11px] font-semibold uppercase tracking-wider text-foreground mt-1">
-                                {ev.type === 'first' ? 'FIRST DETECTION' : ev.type === 'last' ? 'LAST DETECTION' : 'CAMERA TRANSITION'}
-                              </p>
-                              
-                              {ev.type === 'transition' ? (
-                                <p className="text-[11px] font-mono mt-0.5 text-muted-foreground">
-                                  {ev.fromCamera} <ArrowRight className="inline size-3 mx-0.5" /> {ev.toCamera}
-                                </p>
-                              ) : (
-                                <p className="text-[11px] font-mono mt-0.5 text-muted-foreground">
-                                  {ev.toCamera}
-                                </p>
-                              )}
-
-                              {ev.elapsedMs !== undefined && (
-                                <p className="text-[10px] text-muted-foreground mt-1.5 border-t border-border/50 pt-1">
-                                  Elapsed: <span className="text-foreground">{formatDuration(ev.elapsedMs)}</span>
-                                </p>
-                              )}
-                              
-                              <p className="text-[10px] text-muted-foreground mt-0.5">
-                                Confidence: {formatPercentage(ev.confidence)}
-                              </p>
-                            </div>
-                          </div>
-                        )
-                      }) : (
-                        <div className="py-8 text-center text-xs text-muted-foreground">No events available.</div>
-                      )}
-                    </div>
+                ) : trajectory === null ? (
+                  <div role="alert" className="flex-1 flex items-center justify-center rounded-lg border border-destructive/40 bg-destructive/5 p-10 text-center text-xs text-destructive">
+                    The movement path could not be loaded. Run the search again.
                   </div>
-
-                </div>
+                ) : (
+                  <ForensicMovement
+                    path={trajectory?.path ?? []}
+                    cameras={cameras}
+                    options={movementOptions}
+                    onOptionsChange={setMovementOptions}
+                    subjectName={selectedMatch?.profileName || 'this identity'}
+                    totalSightings={trajectory?.totalSightings}
+                  />
+                )}
               </div>
             </div>
           )}

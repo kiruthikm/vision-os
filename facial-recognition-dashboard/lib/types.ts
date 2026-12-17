@@ -212,6 +212,9 @@ export interface SubjectTrajectory {
   profileName: string
   role: ProfileRole | null
   path: TrajectoryNode[]
+  /** Sightings in the requested window; `path` holds at most the newest few thousand of them. */
+  totalSightings: number
+  truncated: boolean
 }
 
 export interface MovementEdge {
@@ -233,6 +236,8 @@ export interface ForensicMatch {
   profileName: string
   role: ProfileRole | null
   cosineSimilarity: number
+  /** Enrolled vectors for a profile, recorded sightings for an unregistered visitor. */
+  embeddingsMatched: number
   lastSeen: string
   cameraName: string
   avatarTone: string

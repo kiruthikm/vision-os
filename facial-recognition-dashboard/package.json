@@ -8,7 +8,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "test:unit": "node --experimental-strip-types --test lib/forensic-movement.test.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.5.0",

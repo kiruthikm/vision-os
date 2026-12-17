@@ -22,14 +22,14 @@ from schemas import (
     AttendanceRecordFullResponse
 )
 from config import IST, to_ist, to_ist_iso, ist_now
-from utils import snapshot_tone_for
+from utils import snapshot_tone_for, parse_gender
 
 router = APIRouter(prefix="/api/analytics", tags=["Analytics"])
 
 @router.get("/movement-network", response_model=MovementNetworkResponse)
 def get_movement_network(hours: int = Query(24), db: Session = Depends(get_db)):
     """Return observed identified-person movement between cameras."""
-    start_time = datetime.now(IST) - timedelta(hours=hours)
+    start_time = ist_now() - timedelta(hours=hours)  # naive IST, like the stored timestamps
     rows = db.query(
         CameraTransition.from_camera_id,
         CameraTransition.to_camera_id,
@@ -173,10 +173,74 @@ def get_duplicates(db: Session = Depends(get_db)):
         return _get_duplicates_fallback(db)
 
 
+def _trajectory_path(
+    db: Session,
+    identity_filter,
+    start: Optional[datetime],
+    end: Optional[datetime],
+    camera_ids: List[str],
+    gender: Optional[str],
+    limit: int,
+):
+    """Sightings of one identity inside the requested window, oldest first, plus the total in the window.
+
+    Only the newest `limit` sightings are returned when the window holds more; the total says how many there were.
+    """
+    query = db.query(Detection).filter(identity_filter)
+    if start is not None:
+        query = query.filter(Detection.timestamp >= start)
+    if end is not None:
+        query = query.filter(Detection.timestamp <= end)
+    if camera_ids:
+        query = query.filter(Detection.camera_id.in_(camera_ids))
+    if gender and gender.lower() != "all":
+        query = query.filter(Detection.gender == parse_gender(gender))
+
+    total = query.order_by(None).count()
+    detections = (
+        query.options(joinedload(Detection.camera))
+        .order_by(Detection.timestamp.desc())
+        .limit(limit)
+        .all()
+    )
+    detections.reverse()  # oldest first
+    path = [
+        TrajectoryNodeResponse(
+            cameraId=d.camera_id,
+            cameraName=d.camera.name if d.camera else "Unknown",
+            zone=d.camera.zone if d.camera else "General",
+            timestamp=to_ist(d.timestamp),
+            confidence=d.confidence,
+            snapshotTone=snapshot_tone_for(d.id),
+        )
+        for d in detections
+    ]
+    return path, total
+
+
 @router.get("/trajectory", response_model=SubjectTrajectoryResponse)
-def get_trajectory(profileId: Optional[str] = Query(None), hours: int = Query(24), db: Session = Depends(get_db)):
-    start_time = datetime.now(IST) - timedelta(hours=hours) if hours > 0 else None
-    
+def get_trajectory(
+    profileId: Optional[str] = Query(None),
+    hours: int = Query(24),
+    date_from: Optional[datetime] = Query(None),
+    date_to: Optional[datetime] = Query(None),
+    camera_ids: Optional[str] = Query(None, description="Comma separated camera ids"),
+    gender: Optional[str] = Query(None),
+    limit: int = Query(5000, ge=1, le=20000),
+    db: Session = Depends(get_db),
+):
+    """Where one identity was seen.
+
+    The window is `date_from`..`date_to` when either is given, otherwise the last `hours` (0 = no limit). A window
+    with no sightings returns an empty path: it never falls back to the identity's whole history, which would show
+    sightings from outside the window the operator asked for.
+    """
+    start_time = _normalize_datetime_filter(date_from)
+    end_time = _normalize_datetime_filter(date_to)
+    if start_time is None and end_time is None and hours > 0:
+        start_time = ist_now() - timedelta(hours=hours)  # naive IST, like the stored timestamps
+    cameras = [c.strip() for c in (camera_ids or "").split(",") if c.strip()]
+
     # If no profileId supplied, find most recently detected profile or first available profile
     if not profileId:
         latest_det = db.query(Detection).filter(Detection.profile_id.isnot(None)).order_by(Detection.timestamp.desc()).first()
@@ -198,33 +262,18 @@ def get_trajectory(profileId: Optional[str] = Query(None), hours: int = Query(24
     profile = db.query(Profile).filter(
         (Profile.id == profileId) | (func.lower(Profile.name) == func.lower(profileId))
     ).first()
-    
-    if profile:
-        det_query = db.query(Detection).options(joinedload(Detection.camera)).filter(
-            Detection.profile_id == profile.id
-        )
-        if start_time is not None:
-            time_bounded = det_query.filter(Detection.timestamp >= start_time).order_by(Detection.timestamp.asc()).all()
-            detections = time_bounded if time_bounded else det_query.order_by(Detection.timestamp.asc()).all()
-        else:
-            detections = det_query.order_by(Detection.timestamp.asc()).all()
 
-        path = [
-            TrajectoryNodeResponse(
-                cameraId=d.camera_id,
-                cameraName=d.camera.name if d.camera else "Unknown",
-                zone=d.camera.zone if d.camera else "General",
-                timestamp=to_ist(d.timestamp),
-                confidence=d.confidence,
-                snapshotTone=snapshot_tone_for(d.id),
-            )
-            for d in detections
-        ]
+    if profile:
+        path, total = _trajectory_path(
+            db, Detection.profile_id == profile.id, start_time, end_time, cameras, gender, limit
+        )
         return SubjectTrajectoryResponse(
             profileId=profile.id,
             profileName=profile.name,
             role=profile.role.value if hasattr(profile.role, 'value') else str(profile.role or "visitor"),
-            path=path
+            path=path,
+            totalSightings=total,
+            truncated=total > len(path),
         )
 
     # 2. Check Unregistered Subject
@@ -232,31 +281,18 @@ def get_trajectory(profileId: Optional[str] = Query(None), hours: int = Query(24
         (UnregisteredSubject.id == profileId) | (UnregisteredSubject.display_name == profileId)
     ).first()
     if unreg:
-        det_query = db.query(Detection).options(joinedload(Detection.camera)).filter(
-            (Detection.unregistered_subject_id == unreg.id) | (Detection.profile_id == unreg.id)
+        path, total = _trajectory_path(
+            db,
+            (Detection.unregistered_subject_id == unreg.id) | (Detection.profile_id == unreg.id),
+            start_time, end_time, cameras, gender, limit,
         )
-        if start_time is not None:
-            time_bounded = det_query.filter(Detection.timestamp >= start_time).order_by(Detection.timestamp.asc()).all()
-            detections = time_bounded if time_bounded else det_query.order_by(Detection.timestamp.asc()).all()
-        else:
-            detections = det_query.order_by(Detection.timestamp.asc()).all()
-
-        path = [
-            TrajectoryNodeResponse(
-                cameraId=d.camera_id,
-                cameraName=d.camera.name if d.camera else "Unknown",
-                zone=d.camera.zone if d.camera else "General",
-                timestamp=to_ist(d.timestamp),
-                confidence=d.confidence,
-                snapshotTone=snapshot_tone_for(d.id),
-            )
-            for d in detections
-        ]
         return SubjectTrajectoryResponse(
             profileId=unreg.id,
             profileName=unreg.display_name,
             role="visitor",
-            path=path
+            path=path,
+            totalSightings=total,
+            truncated=total > len(path),
         )
 
     # Graceful fallback: return empty trajectory instead of breaking client with 404

@@ -76,6 +76,28 @@ export function formatTime(iso: string | undefined | null): string {
   })
 }
 
+/** "15:42" in the display zone, from epoch milliseconds. */
+export function formatClockMs(ms: number): string {
+  return new Date(ms).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: DISPLAY_TIME_ZONE })
+}
+
+/** "15:42:03" in the display zone, from epoch milliseconds. */
+export function formatTimeMs(ms: number): string {
+  return new Date(ms).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, timeZone: DISPLAY_TIME_ZONE })
+}
+
+/** "16 Dec" in the display zone, from epoch milliseconds. */
+export function formatDayMs(ms: number): string {
+  return new Date(ms).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', timeZone: DISPLAY_TIME_ZONE })
+}
+
+/** "16 Dec 15:42:03" - the date matters when a window spans more than a day, so a time alone is ambiguous. */
+export function formatShortDateTime(iso: string | undefined | null): string {
+  const d = parseDateSafe(iso)
+  if (!d) return '—'
+  return `${formatDayMs(d.getTime())} ${formatTime(iso)}`
+}
+
 export function formatDateTime(iso: string | undefined | null): string {
   const d = parseDateSafe(iso)
   if (!d) return '—'

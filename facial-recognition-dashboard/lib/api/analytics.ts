@@ -40,15 +40,30 @@ export const fetchDuplicates = async (): Promise<DuplicateCandidate[]> => {
   }
 }
 
+export type TrajectoryOptions = {
+  hours?: number
+  /** Window and filters of the forensic search the path belongs to (datetime-local values in IST). */
+  from?: string
+  to?: string
+  cameraIds?: string[]
+  gender?: string
+  limit?: number
+}
+
 export const fetchTrajectory = async (
   profileId?: string,
-  hours?: number,
+  options: TrajectoryOptions = {},
 ): Promise<SubjectTrajectory | null> => {
   const params = new URLSearchParams()
   if (profileId)
     params.append('profileId', profileId)
-  if (hours !== undefined)
-    params.append('hours', String(hours))
+  if (options.hours !== undefined)
+    params.append('hours', String(options.hours))
+  if (options.from) params.append('date_from', options.from)
+  if (options.to) params.append('date_to', options.to)
+  if (options.cameraIds && options.cameraIds.length > 0) params.append('camera_ids', options.cameraIds.join(','))
+  if (options.gender && options.gender !== 'all') params.append('gender', options.gender)
+  if (options.limit !== undefined) params.append('limit', String(options.limit))
   const qs = params.toString() ? `?${params.toString()}` : ''
   try {
     const response = await authFetch(`/api/analytics/trajectory${qs}`)

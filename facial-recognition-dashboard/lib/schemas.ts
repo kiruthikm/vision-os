@@ -333,12 +333,17 @@ export const SubjectTrajectorySchema = z.object({
   profile_name: z.string().optional(),
   profileName: z.string().optional(),
   role: z.string().nullable().optional(),
-  path: z.array(TrajectoryNodeSchema).catch([])
+  path: z.array(TrajectoryNodeSchema).catch([]),
+  total_sightings: z.number().optional(),
+  totalSightings: z.number().optional(),
+  truncated: z.boolean().optional()
 }).transform(raw => ({
   profileId: raw.profile_id ?? raw.profileId ?? null,
   profileName: raw.profile_name ?? raw.profileName ?? '',
   role: raw.role ? normalizeRole(raw.role, null as unknown as ProfileRole) : null,
-  path: raw.path
+  path: raw.path,
+  totalSightings: raw.total_sightings ?? raw.totalSightings ?? raw.path.length,
+  truncated: raw.truncated ?? false
 }));
 
 export const MovementEdgeSchema = z.object({
@@ -377,17 +382,23 @@ export const ForensicMatchSchema = z.object({
   role: z.string().nullable().optional(),
   cosine_similarity: z.number().optional(),
   cosineSimilarity: z.number().optional(),
-  last_seen: z.string().optional(),
-  lastSeen: z.string().optional(),
-  camera_name: z.string().optional(),
-  cameraName: z.string().optional(),
+  // The forensic search endpoint names the score `match_score`. Not reading it made every candidate show 0.0%.
+  match_score: z.number().optional(),
+  matchScore: z.number().optional(),
+  embeddings_matched: z.number().optional(),
+  embeddingsMatched: z.number().optional(),
+  last_seen: z.string().nullish(),
+  lastSeen: z.string().nullish(),
+  camera_name: z.string().nullish(),
+  cameraName: z.string().nullish(),
   avatar_tone: z.string().optional(),
   avatarTone: z.string().optional()
 }).transform(raw => ({
   profileId: raw.profile_id ?? raw.profileId ?? null,
   profileName: raw.profile_name ?? raw.profileName ?? '',
   role: raw.role ? normalizeRole(raw.role, null as unknown as ProfileRole) : null,
-  cosineSimilarity: raw.cosine_similarity ?? raw.cosineSimilarity ?? 0,
+  cosineSimilarity: raw.cosine_similarity ?? raw.cosineSimilarity ?? raw.match_score ?? raw.matchScore ?? 0,
+  embeddingsMatched: raw.embeddings_matched ?? raw.embeddingsMatched ?? 0,
   lastSeen: raw.last_seen ?? raw.lastSeen ?? '',
   cameraName: raw.camera_name ?? raw.cameraName ?? '',
   avatarTone: raw.avatar_tone ?? raw.avatarTone ?? AVATAR_TONES[hashString(raw.profile_id ?? raw.profileId ?? '') % AVATAR_TONES.length]

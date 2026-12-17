@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func, select
 from datetime import datetime, timedelta
 import json
+import logging
 import hashlib
 import numpy as np
 
@@ -15,6 +16,7 @@ from dependencies import verify_edge_node
 from state import ai_models
 from utils import snapshot_tone_for, parse_gender, extract_face_embedding
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=['Forensic'])
 
 
@@ -249,9 +251,8 @@ async def run_forensic_search(
         profile = db.query(Profile).filter(
             (Profile.id == profile_id) | (func.lower(Profile.name) == func.lower(profile_id))
         ).first()
-        if profile and profile.embeddings:
-            target_embedding = profile.embeddings[0].vector
-        else:
+        target_embedding = profile_probe_vector(profile) if profile else None
+        if target_embedding is None:
             unreg = db.query(UnregisteredSubject).filter(
                 (UnregisteredSubject.id == profile_id) | (UnregisteredSubject.display_name == profile_id)
             ).first()
@@ -283,6 +284,40 @@ async def run_forensic_search(
         wearing_mask=wearing_mask,
         wearing_glasses=wearing_glasses,
     )
+
+
+def profile_probe_vector(profile) -> Optional[List[float]]:
+    """One representative 512-D probe for an enrolled profile: the normalised mean of its stored vectors.
+
+    This used to be `profile.embeddings[0]`, which has no defined order, so the same search could probe with a good
+    photo one time and a poor or group-average vector the next.
+    """
+    total = None
+    used = 0
+    for emb in (profile.embeddings or []):
+        raw = emb.vector
+        if raw is None:
+            continue
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                continue
+        vec = np.asarray(raw, dtype=np.float32).flatten()
+        if vec.size != 512:
+            continue
+        norm = float(np.linalg.norm(vec))
+        if norm < 1e-6:
+            continue
+        vec = vec / norm
+        total = vec if total is None else total + vec
+        used += 1
+    if total is None or used == 0:
+        return None
+    mean_norm = float(np.linalg.norm(total))
+    if mean_norm < 1e-6:
+        return None
+    return (total / mean_norm).astype(np.float32).tolist()
 
 
 def run_forensic_vector_query(
@@ -328,12 +363,14 @@ def run_forensic_vector_query(
     is_pgvector = hasattr(Embedding.vector, 'cosine_distance') and getattr(db.bind, 'dialect', None) and db.bind.dialect.name == "postgresql"
     if is_pgvector:
         distance_expr = Embedding.vector.cosine_distance(target_embedding)
+        # One row per profile with its closest embedding. Without the grouping a profile with many close embeddings
+        # (193 for one staff member) fills the 25-row limit and every other matching profile is cut off.
         query = db.query(
             Profile,
-            distance_expr.label("distance")
+            func.min(distance_expr).label("distance")
         ).join(Embedding, Profile.id == Embedding.profile_id).filter(
             distance_expr <= max_distance
-        )
+        ).group_by(Profile.id)
 
         if detection_filters:
             matching_profile_ids = select(Detection.profile_id).filter(
@@ -440,19 +477,27 @@ def run_forensic_vector_query(
                     if detection_filters:
                         latest_d_q = latest_d_q.filter(*detection_filters)
                     latest_d = latest_d_q.order_by(Detection.timestamp.desc()).first()
+                    if detection_filters and latest_d is None:
+                        continue  # no sighting inside the requested window/cameras (enrolled profiles are skipped the same way)
+                    # UnregisteredSubject has no capture_count / last_seen columns. Reading them raised AttributeError, which the
+                    # except below swallowed, so no unregistered subject was ever returned. Use the recorded sightings instead.
+                    sightings = db.query(func.count(Detection.id)).filter(
+                        Detection.unregistered_subject_id == u.id
+                    ).scalar() or 0
                     matches.append(
                         ForensicMatchResponse(
                             profile_id=u.id,
                             profile_name=u.display_name,
                             role="visitor",
                             match_score=round(max(0.0, min(1.0, sim)), 4),
-                            embeddings_matched=u.capture_count or 1,
-                            last_seen=latest_d.timestamp if latest_d else u.last_seen,
+                            embeddings_matched=max(1, int(sightings)),
+                            last_seen=latest_d.timestamp if latest_d else u.updated_at,
                             camera_name=latest_d.camera.name if (latest_d and latest_d.camera) else "Archive Camera",
                             avatarTone=snapshot_tone_for(u.id),
                         )
                     )
         except Exception:
+            logger.warning("Forensic search skipped unregistered subject %s", getattr(u, "id", "?"), exc_info=True)
             continue
 
     matches.sort(key=lambda m: m.match_score, reverse=True)

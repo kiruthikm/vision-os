@@ -747,6 +747,8 @@ class SubjectTrajectoryResponse(BaseModel):
     profileName: str
     role: str
     path: List[TrajectoryNodeResponse]
+    totalSightings: int = 0     # sightings in the requested window (the path holds at most `limit` of them)
+    truncated: bool = False
 
 
 class MovementEdgeResponse(BaseModel):
