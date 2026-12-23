@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320" role="img" aria-labelledby="t d">
+  <title id="t">Sentinel Vision OS</title>
+  <desc id="d">Real-time CCTV intelligence platform: face recognition, PPE and pose analytics, forensic search.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0a1020"/>
+      <stop offset="0.55" stop-color="#0f1f3d"/>
+      <stop offset="1" stop-color="#11305a"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#6366f1"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#9fb3d1" stroke-opacity="0.07" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1280" height="320" fill="url(#bg)"/>
+  <rect width="1280" height="320" fill="url(#grid)"/>
+  <circle cx="190" cy="160" r="170" fill="url(#glow)"/>
+
+  <!-- mark: lens + detection brackets -->
+  <g transform="translate(190 160)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <circle r="86" stroke="url(#accent)" stroke-width="3" stroke-opacity="0.9"/>
+    <circle r="58" stroke="#38bdf8" stroke-width="2" stroke-opacity="0.55" stroke-dasharray="3 9"/>
+    <circle r="30" stroke="url(#accent)" stroke-width="4"/>
+    <circle r="9" fill="#e0f2fe" stroke="none"/>
+    <path d="M-120 -64V-120H-64 M64 -120H120V-64 M120 64V120H64 M-64 120H-120V64" stroke="#e0f2fe" stroke-width="5"/>
+    <path d="M0 -104V-92 M0 92V104 M-104 0H-92 M92 0H104" stroke="#38bdf8" stroke-width="3"/>
+  </g>
+
+  <!-- wordmark -->
+  <g font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif">
+    <text x="360" y="148" font-size="64" font-weight="700" fill="#ffffff" letter-spacing="-1">Sentinel Vision OS</text>
+    <rect x="362" y="164" width="96" height="5" rx="2.5" fill="url(#accent)"/>
+    <text x="360" y="208" font-size="23" fill="#b6c6de">Real-time CCTV intelligence, from the edge to the dashboard.</text>
+
+    <g font-size="14" font-weight="600" letter-spacing="1.2" fill="#cfe3ff">
+      <rect x="360" y="236" width="172" height="34" rx="17" fill="#ffffff" fill-opacity="0.07" stroke="#38bdf8" stroke-opacity="0.45"/>
+      <text x="446" y="258" text-anchor="middle">FACE RECOGNITION</text>
+      <rect x="544" y="236" width="196" height="34" rx="17" fill="#ffffff" fill-opacity="0.07" stroke="#38bdf8" stroke-opacity="0.45"/>
+      <text x="642" y="258" text-anchor="middle">PPE &amp; POSE ANALYTICS</text>
+      <rect x="752" y="236" width="170" height="34" rx="17" fill="#ffffff" fill-opacity="0.07" stroke="#38bdf8" stroke-opacity="0.45"/>
+      <text x="837" y="258" text-anchor="middle">FORENSIC SEARCH</text>
+      <rect x="934" y="236" width="150" height="34" rx="17" fill="#ffffff" fill-opacity="0.07" stroke="#38bdf8" stroke-opacity="0.45"/>
+      <text x="1009" y="258" text-anchor="middle">LIVE CAMERAS</text>
+    </g>
+  </g>
+</svg>

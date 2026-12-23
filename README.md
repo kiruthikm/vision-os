@@ -1,255 +1,315 @@
-# Facial Recognition & Analytics Platform
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="Sentinel Vision OS: real-time CCTV intelligence" width="100%">
+</p>
 
-An end-to-end, real-time facial recognition and vector-search analytics platform designed to bridge local edge-inference with a cloud-native Next.js dashboard.
+<p align="center">
+  <a href="https://github.com/kiruthikm/vision-os/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kiruthikm/vision-os/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="Python 3.11" src="https://img.shields.io/badge/python-3.11-3776AB?logo=python&logoColor=white">
+  <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-0.115-009688?logo=fastapi&logoColor=white">
+  <img alt="Next.js 16" src="https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white">
+  <img alt="PostgreSQL 16 with pgvector" src="https://img.shields.io/badge/PostgreSQL-16%20%2B%20pgvector-4169E1?logo=postgresql&logoColor=white">
+  <img alt="OpenVINO and ONNX Runtime" src="https://img.shields.io/badge/inference-OpenVINO%20%7C%20ONNX%20Runtime-0071C5">
+  <img alt="Docker Compose" src="https://img.shields.io/badge/deploy-Docker%20Compose-2496ED?logo=docker&logoColor=white">
+</p>
 
-## Description
-This system processes live RTSP and webcam video feeds on edge devices, extracting facial embeddings and PPE/pose analytics using commercially licensed Apache-2.0/MIT ONNX Runtime and OpenVINO Open Model Zoo models. It synchronizes captures with a cloud-hosted PostgreSQL vector database (`pgvector`) via a dual-write pipeline. A full-stack Next.js and FastAPI dashboard consumes this data via WebSockets to provide real-time security alerts, attendance/footfall analytics, and forensic similarity searches across recorded detections.
+<p align="center">
+  <a href="#overview">Overview</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#configuration">Configuration</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="#security-and-privacy">Security</a>
+</p>
 
-## Key Features
-- **Real-Time Edge Inference**: Low-latency face detection and re-identification using commercially licensed OpenVINO OMZ (`omz_face_0204_v1` / `omz_reid_0095_v1`) and YuNet/SFace fallback models running on ONNX Runtime CPU/GPU Execution Providers (see [docs/MODEL_COMPLIANCE.md](docs/MODEL_COMPLIANCE.md)).
-- **`pgvector` Forensic Search**: Execute cosine-similarity searches (`<=>`) natively in PostgreSQL using HNSW indexing to find matching suspects from static photo uploads.
-- **Live-Streaming Telemetry**: Bi-directional WebSockets push instantaneous security alerts, camera health events, and KPI changes directly to the React frontend.
-- **Resilient Dual-Write Pipeline**: Employs a local `.csv` transaction log paired with asynchronous SQLAlchemy cloud inserts, ensuring resilience during network partitions.
-- **Identity Deduplication**: Nearest-neighbor index scans compute vector distances to surface duplicate identities for merge review.
-- **Robust Error Handling**: Granular React Error Boundaries prevent individual dashboard widgets from crashing the global UI.
-- **Distributed Processing**: Offload heavy ML inference to GPU instances using the frame sender and detection service.
+---
 
-## Tech Stack
-- **Frontend**: Next.js 16, React 19, TailwindCSS, Lucide Icons, @tanstack/react-query
-- **Backend API**: Python 3.11, FastAPI, Uvicorn, WebSockets, SQLAlchemy 2.0 (ORM)
-- **Computer Vision / AI**: ONNX Runtime (OpenVINO OMZ `face-detection-0204/0205` & `face-reidentification-retail-0095`, `RF-DETR` PPE, `YOLOX-S`, `RTMPose-S`), OpenCV, PyAV, FFmpeg (hardware-accelerated decode)
-- **Database**: PostgreSQL 16 with pgvector extension (HNSW index)
-- **Deployment**: Docker Compose v2 (Production & Dev profiles)
+## Overview
 
-## Getting Started
+**Sentinel Vision OS** turns CCTV streams into searchable, auditable intelligence. It watches live RTSP cameras,
+recognises people, checks PPE compliance, tracks attendance and asset movement, and lets investigators search every
+recorded detection by face. It runs on one on-site PC or on a cloud VM, on CPU, NVIDIA GPU or Intel graphics.
 
-```bash
-# 1. Configure secrets (never commit .env)
-cp .env.example .env
-#    Required: POSTGRES_PASSWORD, SECRET_KEY, EDGE_API_KEY, ADMIN_PASSWORD, DVR_PASSWORD
-#    Generate strong values with:  openssl rand -hex 32
+| Capability | What it does |
+| :--- | :--- |
+| **Live camera wall** | Each camera is pulled once by a go2rtc relay and played in the browser as compressed video over an authenticated WebSocket. |
+| **Face recognition** | OpenVINO Open Model Zoo detection and re-identification embeddings, with YuNet / SFace as fallback. Multi-frame confirmation stops names flickering to "Unknown". Unknown people are grouped for review, naming and merging. |
+| **Forensic search** | Upload a photo and search every recorded detection with pgvector (HNSW index, cosine distance). A movement view follows a person across cameras. |
+| **PPE compliance** | Helmet and vest are checked per tracked person, only where a rule requires them for that camera and zone. Violations raise alerts. |
+| **Attendance** | Doorway tripwire counting in and out, with loitering suppression and exit-identity inheritance. |
+| **Asset flow** | Anchors stationary assets and tracks how long they dwell, freezing state while a worker occludes them. |
+| **Hazard shield** | Small-pest and perimeter hazard detection with a temporal confirmation gate. |
+| **Anti-spoofing** | Server-side liveness checks on face crops. A spoof alert needs corroborating evidence, which cuts false alarms on washed-out cameras. |
+| **Camera health** | Heartbeats and "feed lost" alerts for every camera that should be streaming. |
+| **Video audit** | Finds gaps in recorded footage, builds chain-of-custody manifests, and ingests offline footage in batches. |
+| **Offline-first edge** | Edge nodes buffer events in a local SQLite ledger and sync idempotently when the network returns. |
+| **Governance** | Admin, operator and viewer roles, an audit log, scoped edge-device API keys and biometric data retention. |
 
-# 2. Fetch model weights (not stored in git) - see models/README.md
-# 3. Start the stack (Postgres + Redis + backend :1223 + dashboard :3000)
-docker compose up -d --build
+The dashboard has tabs for Alerts, Analytics, Attendance, Asset Flow, CCTV Persons, Forensic search, Hazard Shield,
+Operational Visits, Profiles, Vision Layers, ROI Studio and System.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph SITE["On site"]
+        CAM[["IP cameras / DVR<br/>RTSP"]]
+        EDGE["Edge node, optional<br/>facial_recognition/<br/>SQLite event ledger"]
+    end
+
+    subgraph SRV["Server: Docker Compose"]
+        direction TB
+        CADDY["Caddy<br/>HTTPS reverse proxy"]
+        RELAY["go2rtc relay<br/>one pull per camera"]
+        API["FastAPI backend<br/>REST · WebSockets · AI workers"]
+        ENG["engine_v2<br/>pose · PPE · tracking · rules"]
+        WEB["Next.js dashboard"]
+        DB[("PostgreSQL 16<br/>+ pgvector")]
+        REDIS[("Redis<br/>WebSocket fan-out")]
+    end
+
+    USER(["Operators<br/>browser"])
+
+    CAM -->|"RTSP"| RELAY
+    CAM -->|"RTSP"| EDGE
+    RELAY -->|"RTSP copy"| API
+    API --- ENG
+    API <--> DB
+    API <--> REDIS
+    EDGE -->|"events · HTTPS + API key"| CADDY
+    USER -->|"HTTPS"| CADDY
+    CADDY -->|"/api · /ws"| API
+    CADDY -->|"/"| WEB
 ```
 
-Local development without Docker:
+### Detection pipeline
+
+Every AI scan of a live camera follows the same path ([`backend/rtsp_stream_manager.py`](backend/rtsp_stream_manager.py),
+[`engine_v2/person_stage.py`](engine_v2/person_stage.py)). The person stage runs first, and the face stage then looks
+for faces inside the people it found.
+
+```mermaid
+flowchart TD
+    FR["Camera frame<br/>from the relay"] --> MG{"Motion gate and<br/>scan scheduler"}
+    MG -->|"skip"| KEEP["Keep last overlay"]
+    MG -->|"scan"| PS
+
+    subgraph PERSON["Person stage · engine_v2"]
+        direction TB
+        PS["Pose model<br/>RTMPose-S, tiled for small people"] --> TR["Tracker<br/>stable ids, static look-alike filter"]
+        TR --> PPE["PPE verdict per track<br/>helmet and vest on keypoint crops"]
+    end
+
+    subgraph FACE["Face stage"]
+        direction TB
+        FD["Face detection<br/>inside person boxes, full frame if none"] --> EM["Embedding and gallery match"]
+        EM --> SI["Multi-frame identity confirmation"]
+    end
+
+    TR --> FD
+    PPE --> RL["Vision layers and rules<br/>zones, required objects"]
+    SI --> EVT
+    RL --> EVT["Detections and alerts"]
+    EVT --> PG[("PostgreSQL")]
+    EVT --> WS["WebSocket push<br/>alerts · cameras · KPIs"]
+```
+
+### Live video path
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Browser
+    participant C as Caddy
+    participant A as FastAPI backend
+    participant R as go2rtc relay
+    participant D as Camera / DVR
+
+    R->>D: Pull the stream once (RTSP)
+    B->>C: Open /ws/live/{camera_id}
+    C->>A: Proxy the WebSocket
+    A->>A: Check the login
+    A->>R: Request that camera's stream
+    R-->>A: Compressed fMP4 video
+    A-->>B: fMP4 segments over the WebSocket
+    Note over B: Played with Media Source Extensions
+```
+
+The relay is optional (`STREAM_RELAY_URL`). Its API and RTSP ports stay on the private Docker network because they
+carry camera passwords. More diagrams (deployment topology, edge sync, data model, CI) are in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+---
+
+## Quick start
+
+### Production on any Docker host
+
+```bash
+git clone https://github.com/kiruthikm/vision-os.git && cd vision-os
+
+cp .env.production.example .env   # fill in SECRET_KEY, EDGE_API_KEY, ADMIN_PASSWORD, POSTGRES_PASSWORD
+python scripts/preflight.py       # refuses placeholders and weak secrets
+
+docker compose -f docker-compose.prod.yml --env-file .env up -d --build
+```
+
+Open `https://<PUBLIC_HOST>` (default `https://localhost`), sign in as `admin` with `ADMIN_PASSWORD`, and add your
+cameras in the dashboard. Any RTSP URL works. Only Caddy publishes ports; everything else stays on the private network.
+
+> **Model weights are not stored in git.** Copy the `models/` folder from your build machine, then run
+> `python scripts/preflight.py`, which checks every file against [`deploy/models.sha256`](deploy/models.sha256).
+> Sources and licences are listed in [`models/README.md`](models/README.md).
+
+### Single-PC pilot stack
+
+```bash
+cp .env.example .env              # set the required secrets, see Configuration
+docker compose up -d --build      # Postgres, Redis, backend :1223, dashboard :3000, detector
+python scripts/smoke_test.py      # 12-check end-to-end test against the running stack
+```
+
+### Run from source
 
 ```bash
 # Backend (Python 3.11+)
 pip install -r backend/requirements.txt
-cd backend && python -m uvicorn main:app --port 1223
+cd backend && python -m uvicorn main:app --reload --port 1223
 
 # Dashboard (Node 20+, pnpm)
 cd facial-recognition-dashboard && pnpm install && pnpm dev
+
+# Edge runner on Windows (CPU)
+.\scripts\run-cpu.ps1 -Setup      # first run
+.\scripts\run-cpu.ps1
 ```
 
-### Tests & checks
+The OpenAPI documentation is served at `/docs` on the backend unless `ENVIRONMENT=production` or `API_DOCS_DISABLED`
+is set.
 
-```bash
-PYTHONPATH=backend:. pytest backend/tests -q      # backend (needs SECRET_KEY / EDGE_API_KEY env vars, see CI)
-cd facial-recognition-dashboard
-pnpm exec tsc --noEmit && pnpm run lint            # type-check + lint
-E2E_PASSWORD=... pnpm test:e2e                     # Playwright smoke test (needs a running stack)
-```
+---
 
-## Repository Layout
+## Configuration
 
-| Path | Purpose |
+Only the secrets are required. Everything else has a working default. Generate each secret separately with
+`python3 -c "import secrets; print(secrets.token_urlsafe(48))"`.
+
+| Variable | Required | Purpose |
+| :--- | :---: | :--- |
+| `SECRET_KEY` (or `JWT_SECRET`) | yes | Signs login tokens. |
+| `EDGE_API_KEY` | yes | Key edge devices use to send events. Admins can also issue scoped per-device keys. |
+| `ADMIN_PASSWORD` | yes | Password of the root admin (12+ characters). Use named accounts for day-to-day work. |
+| `POSTGRES_PASSWORD` | yes\* | Password of the bundled pgvector database. \*Not needed if you set `DATABASE_URL`. |
+| `DATABASE_URL` | no | Use your own PostgreSQL (pgvector enabled) and remove `localdb` from `COMPOSE_PROFILES`. |
+| `PUBLIC_HOST` | no | Name or IP people type in the browser. A DNS name gets a Let's Encrypt certificate. |
+| `FACE_CROP_KEY` | no | Encrypts stored enrolment face crops. Back it up: a lost key makes the crops unreadable. |
+| `DETECTION_IMAGE_RETENTION_DAYS` | no | Days to keep detection face crops (default `30`). |
+| `RTSP_MAX_CONCURRENT_AI` | no | Camera frames analysed at the same time (default `2`; `3` measured well on 8 vCPU). |
+| `STREAM_RELAY_URL` | no | go2rtc relay address (default `http://relay:1984` in the production stack). |
+| `DVR_IP`, `DVR_USERNAME`, `DVR_PASSWORD`, … | no | Bootstrap cameras from a DVR or NVR instead of adding them in the dashboard. |
+
+The full list is in [`.env.example`](.env.example) and [`.env.production.example`](.env.production.example). **Never
+commit the real `.env`.**
+
+---
+
+## Technology
+
+| Layer | Stack |
 | :--- | :--- |
-| `backend/` | FastAPI service: auth, REST/WebSocket API, Alembic migrations, tests |
-| `facial-recognition-dashboard/` | Next.js operator dashboard |
-| `facial_recognition/` | Edge pipeline: capture, detection, recognition, ledger |
-| `engine_v2/` | Vision engine: pose/HOI, PPE, tracking, zone and hazard rules |
-| `scripts/` | Batch audit, evaluation and maintenance tooling |
-| `models/` | Model inventory and licences (weights are downloaded separately) |
-| `docs/` | Architecture, deployment and compliance documentation |
+| **Dashboard** | Next.js 16, React 19, TypeScript 5.7, Tailwind CSS 4, TanStack Query 5, Recharts, Zod, Playwright |
+| **Backend** | Python 3.11, FastAPI, SQLAlchemy 2, Alembic, WebSockets, Uvicorn |
+| **Vision** | OpenVINO, ONNX Runtime (CPU or CUDA), OpenCV, FFmpeg |
+| **Models** | YOLOX-S (people), RTMPose-S (pose), RF-DETR Small and a DINOv2-small head classifier (PPE), OpenVINO `face-detection-0204/0205` and `face-reidentification-retail-0095`, YuNet and SFace (fallback) |
+| **Data** | PostgreSQL 16 with pgvector (HNSW), Redis 7, SQLite (edge ledger) |
+| **Infrastructure** | Docker Compose, Caddy 2, go2rtc 1.10, GitHub Actions |
 
-## Data & Privacy
+All runtime models use Apache-2.0 or MIT weights. Status and open items are tracked in
+[docs/MODEL_COMPLIANCE.md](docs/MODEL_COMPLIANCE.md).
 
-This project processes biometric data. The repository intentionally contains **no** footage, face crops,
-enrolment images, per-person audit sheets, databases or credentials (see `.gitignore`).
-Keep such material in private storage, and review `docs/MODEL_COMPLIANCE.md` before distributing model weights.
+---
 
-## High-Throughput 3K Surveillance Audit Engine (Engine v1 & Engine v2)
-
-For forensic ingestion of continuous multi-day 3K surveillance footage (30 unbroken days of 3K HEVC @ 30 FPS, 998 clips, ~954 GB), the platform incorporates two high-throughput processing architectures:
-
-### Engine v2: Computer Vision HOI Keypoint Fusion System
-Engine v2 (engine_v2/) is our second-generation forensic surveillance engine designed specifically to eliminate bounding-box limitations on critical plant assets. Using Ultralytics YOLOv8-pose 17-keypoint skeletal tracking and sub-pixel Euclidean distance metrics from operator wrists to equipment zones, Engine v2 achieves **100% ground-truth recovery** of micro-switch toggles, automated cross-chunk FFmpeg video stitching, and multi-zone operational session clustering.
-
-- **Architecture Specification:** [docs/ENGINE_V2_ARCHITECTURE_SPECIFICATION.md](docs/ENGINE_V2_ARCHITECTURE_SPECIFICATION.md)
-- **Regression Testing & Precision Audit:** [docs/06_REGRESSION_TESTING_AND_GLOBAL_CALIBRATION_AUDIT.md](docs/06_REGRESSION_TESTING_AND_GLOBAL_CALIBRATION_AUDIT.md)
-- **JarvisLabs Cloud GPU 30-Day Execution Guide:** [docs/JARVISLABS_30DAY_EXECUTION_GUIDE.md](docs/JARVISLABS_30DAY_EXECUTION_GUIDE.md)
-- **Security Audit & Engine v2 Changelog:** [docs/ENGINE_V2_AND_SECURITY_AUDIT_CHANGELOG.md](docs/ENGINE_V2_AND_SECURITY_AUDIT_CHANGELOG.md)
-
-#### Running Engine v2:
-```bash
-# Audit a single day (e.g. Day 25)
-python -m engine_v2.run_engine_v2 --day 25
-
-# Audit morning operational window (06:00 to 12:30)
-python -m engine_v2.run_engine_v2 --day 25 --hours 6 13
-
-# Production batch processing across all 30 days
-python -m engine_v2.run_engine_v2 --all-days --workers 4
-
-# Run the 4-tier automated surveillance regression test suite
-python scripts/run_surveillance_regression_test.py
-
-# Extract targeted incident clips from archive footage
-python scripts/extract_day05_clips.py
-```
-
-
-### Cloud GPU Production Execution (JarvisLabs 30-Day Batch Runner)
-For rapid multi-day processing on dedicated NVIDIA Cloud GPUs (RTX 4090 / A5000 / A6000), use the automated JarvisLabs orchestrator:
-
-```bash
-# 1. Automated cloud environment provisioning
-bash scripts/setup_jarvislabs.sh
-
-# 2. Run both Engine 1 and Engine 2 across all 30 days
-python3 scripts/run_30day_jarvislabs.py --engine all --days 1-30 --cctv-dir /workspace/cctv --workers 4
-
-# 3. Run Engine 2 only (HOI Computer Vision & Switch Incident Recovery)
-python3 scripts/run_30day_jarvislabs.py --engine 2 --days 1-30 --cctv-dir /workspace/cctv
-
-# 4. Run Engine 1 only (Face Vectorization & Persona Clustering)
-python3 scripts/run_30day_jarvislabs.py --engine 1 --days 1-30 --workers 4
-
-# 5. Long-running overnight execution with automatic instance shutdown
-python3 scripts/run_30day_jarvislabs.py --engine all --days 1-30 --cctv-dir /workspace/cctv --auto-shutdown
-```
-
-### Engine v1: 4-Stage Distributed Pipeline (Legacy Baseline)
-For forensic ingestion of continuous multi-day 3K surveillance footage (30 unbroken days of 3K HEVC @ 30 FPS, 998 clips, ~954 GB), the platform incorporates a 4-stage distributed processing pipeline:
+## Repository layout
 
 ```text
-[Master 3K CCTV Footage (<archive-path>)] (Read-Only :ro)
-               │
-               ▼  (Direct Sequential Stream @ 45 MB/s)
-[Stage 1: Hardware Sentry + Sniper Engine]
-   ├── Hardware Sentry (Intel Iris Xe d3d11va + HEVC I-frame skipping)
-   │     • Scans Doorway Choke-point [1250, 120, 1550, 380] at 115x real-time (22s / 45-min clip)
-   │     • Filters IR sensor noise with calibrated human threshold (>1,000 px)
-   │     • Skips 100% of unoccupied clips with zero disk writes
-   └── Lossless Perimeter Sniper
-         • Buffers active sessions: [-15s, +300s] with clip-boundary carry-over
-         • Extracts 1:1 lossless perimeter crops [295, 20, 1490, 780] at 1 FPS
-         • Compresses 31.8 GB/day of raw video into ~2.7 GB lossless candidate crops
-               │
-               ▼  (Lightweight tarball upload < 2 mins)
-[Stage 2: Cloud GPU Vectorization (JarvisLabs RTX 5000 / A5000)]
-   • Runs GPU-accelerated face detection and embedding extraction via ONNX Runtime / TensorRT
-   • Computes forensic face sharpness & quality scores (0-100%)
-   • Streams normalized unit vectors directly into PostgreSQL detections table
-               │
-               ▼  (Local Database Query)
-[Stage 3: Spatial Behavior & Zone Collision Auditing]
-   • DBSCAN / Cosine-distance clustering of tracklets into persistent identities (SUBJ-01 to SUBJ-XX)
-   • Strict spatial polygon collision auditing against calibrated plant equipment:
-       - Multiport Valves: [755, 220, 985, 360]
-       - Ultimate Power Switch: [998, 155, 1090, 265]
-       - RO Skid Controls: [945, 345, 1210, 510]
-   • Auto-trims lossless 3K MP4 evidence clips for any equipment interactions
-               │
-               ▼
-[Stage 4: Signed Executive Audit Dossier Compilation]
-   • Compiles comprehensive PDF Surveillance Audit Dossier with cryptographic SHA-256 evidence hashes
-   • Strict forensic objectivity: unassigned subjects cataloged strictly as Pending Identification
+.
+├── backend/                       FastAPI service, RTSP workers, Alembic migrations, tests
+├── engine_v2/                     Vision engine: pose, PPE, tracking, zone rules, hazard shield
+├── facial_recognition/            Edge pipeline: capture, recognition, offline ledger, sync
+├── facial-recognition-dashboard/  Next.js operator dashboard
+├── deploy/                        Caddy and go2rtc config, model checksums, seed configuration
+├── docs/                          Architecture, deployment and compliance documentation
+├── models/                        Model inventory and licences (weights fetched separately)
+├── scripts/                       Preflight, smoke test, camera import, backups, batch audits
+├── docker-compose.yml             Single-PC pilot stack
+├── docker-compose.prod.yml        Production stack: Caddy, relay, backend, dashboard, Postgres, Redis
+└── .github/workflows/ci.yml       CI pipeline
 ```
 
-### Running the Surveillance Pipeline
+---
+
+## Testing
+
 ```bash
-# Stage 1: Hardware-accelerated candidate extraction (Days 1 to 10)
-python scripts/stage1_sentry_sniper_pipeline.py --start-day 1 --end-day 10
+PYTHONPATH=backend:. pytest backend/tests -q   # backend (needs SECRET_KEY and EDGE_API_KEY set, see CI)
 
-# Stage 2: Cloud GPU vectorization
-python scripts/stage2_cloud_worker.py --manifest ./data/stage1_candidates/day_01/manifest.json
-
-# Validate ground-truth recall against PostgreSQL
-python scripts/test_stage1_recall.py
+cd facial-recognition-dashboard
+pnpm exec tsc --noEmit && pnpm run lint        # type-check and lint
+pnpm test:unit                                 # unit tests
+E2E_PASSWORD=... pnpm test:e2e                 # Playwright smoke test (needs a running stack)
 ```
 
-## Architecture Options
+CI runs a security audit, backend lint and tests, a frontend lint and build, and a Compose validation on every push
+and pull request. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-### Option 1: Local Edge Processing
-The standard edge-to-cloud architecture:
-1. **Edge CV Node (`facial_recognition/`)**: A local Python process captures live video frames from RTSP streams or webcams, detects faces, extracts embedding vectors, and identifies known profiles using ONNX Runtime (`omz_apache` / `yunet_sface`). It maintains a local SQLite ledger (`event_ledger.py`) for offline resilience and syncs detections to the backend API.
-2. **Backend API (`backend/`)**: A FastAPI server on port 1223 ingests edge events and persists them into PostgreSQL via SQLAlchemy. When `ENABLE_FORENSIC_SEARCH=true`, it loads the face model in memory to extract embeddings from photo uploads and run forensic vector similarity searches.
-3. **Database (`PostgreSQL + pgvector`)**: Stores relational models (Profiles, Cameras, Alerts, Detections) and uses `pgvector` HNSW index scans with cosine distance (`<=>`) for vector searches.
-4. **Dashboard (`facial-recognition-dashboard/`)**: A Next.js application that renders real-time feeds, telemetry, analytics, vector enrollment, and recorded footage audits.
+---
 
-### Option 2: Remote GPU Offloaded Detection
-For edge machines without dedicated GPUs:
-1. **Local Edge**: Runs `facial_recognition/pc_frame_sender.py` or uses remote detection in `main_cpu.py` / `main.py` with `REMOTE_DETECTION_URL`.
-2. **Remote Detection Backend**: A GPU-enabled FastAPI backend instance exposes `POST /detect` secured with `EDGE_API_KEY`, performing GPU-accelerated face detection and embedding extraction before returning results.
+## Security and privacy
 
-See [GET_STARTED.md](GET_STARTED.md) and [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md) for detailed configuration options.
+Sentinel Vision OS processes **biometric data**. Treat every deployment accordingly.
 
-## Design & Implementation Highlights
-- **Headless Server Compatibility**: Fully containerized and verified for headless Linux and Windows environments.
-- **WebSocket Push & Selective Sync**: Implemented WebSocket channels (`/ws/alerts`, `/ws/cameras`, `/ws/kpis`) with client invalidations via `@tanstack/react-query`.
-- **Vector Index Search & Deduplication**: Employs PostgreSQL `pgvector` HNSW index scans with cosine distance (`<=>`) for fast candidate retrieval, paired with nearest-neighbor duplicate identity detection.
-- **Resilient Offline Ledger**: Edge events persist locally in SQLite with deterministic SHA-256 event IDs for idempotent multi-node sync.
+- **Access control:** JWT login with `admin`, `operator` and `viewer` roles; security-relevant actions are written to an
+  audit log; edge devices authenticate with scoped API keys.
+- **Network:** in production only Caddy is published, with HSTS and other security headers. The database, Redis and the
+  relay are never exposed.
+- **Data retention:** detection face crops are purged after 30 days by default; enrolment crops can be encrypted at
+  rest with `FACE_CROP_KEY`.
+- **Never commit footage, face crops, enrolment images, databases or credentials** (see `.gitignore`). Keep such
+  material in private storage.
 
-## Setup
+To report a vulnerability, follow [SECURITY.md](SECURITY.md). Please do not open a public issue.
 
-### Option A: Full Docker Stack (Recommended)
-1. Copy the example environment file:
-   ```bash
-   cp .env.example .env
-   ```
-2. Generate required secrets (`POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `SECRET_KEY`, `EDGE_API_KEY`, `ADMIN_PASSWORD`) as described in `docs/DEVELOPER_GUIDE.md`.
-3. Launch the container stack:
-   ```bash
-   docker compose up -d --build
-   ```
-4. Verify the stack:
-   ```bash
-   python scripts/smoke_test.py
-   ```
-   - Dashboard: http://localhost:3000
-   - Backend API: http://localhost:1223
-
-### Option B: Local Development
-1. **Backend**:
-   ```bash
-   cd backend
-   pip install -r requirements.txt
-   uvicorn main:app --reload --port 1223
-   ```
-2. **Frontend**:
-   ```bash
-   cd facial-recognition-dashboard
-   pnpm install
-   pnpm dev
-   ```
-3. **Edge Pipeline (Windows PowerShell)**:
-   ```powershell
-   .\scripts\run-cpu.ps1 -Setup      # First-time setup
-   .\scripts\run-cpu.ps1             # Launch CPU edge runner
-   ```
-
-## Commands Cheat Sheet
-
-### 1. Gallery & Unknown Faces Management
-- **Dashboard Unregistered People**: View, name, assign, or merge unknown faces directly in the Sentinel Dashboard UI (`/api/unregistered-subjects`).
-- **`python facial_recognition/enroll.py`**: Rebuilds the `gallery.npz` file from photos placed inside `facial_recognition/known_faces/`.
-
-### 2. Edge Cameras & Detection
-- **`.\scripts\run-cpu.ps1`**: Runs the CPU-optimized camera runner with multi-camera RTSP support.
-- **`python facial_recognition/main_cpu.py --tier max`**: Runs CPU inference at 480x480 resolution for high-accuracy doorway capture.
-- **`python facial_recognition/run.py`**: GPU camera runner for systems with NVIDIA CUDA support.
-
-### 3. Verification & Auditing
-- **`python scripts/smoke_test.py`**: Runs the 12-check end-to-end integration smoke test against a running backend stack.
-- **`python scripts/generate_security_report_pdf.py`**: Generates the CCTV security compliance and gap audit report PDF.
-- **`pytest backend/tests`**: Runs the backend automated test suite.
+---
 
 ## Documentation
-- **[Developer Guide](docs/DEVELOPER_GUIDE.md)**: Architecture, daily workflows, configuration reference, and roadmap.
-- **[Getting Started](GET_STARTED.md)**: Setup guide for distributed and remote GPU deployments.
-- **[Integration Guide](docs/INTEGRATION_GUIDE.md)**: Camera NVR integration, RTSP streaming, and authentication reference.
+
+| Topic | Read |
+| :--- | :--- |
+| **Start here** | [Quick start](docs/QUICKSTART.md) · [Get started](GET_STARTED.md) · [Developer guide](docs/DEVELOPER_GUIDE.md) |
+| **Deploy** | [Deployment](docs/DEPLOYMENT.md) · [Deployment guide](docs/DEPLOYMENT_GUIDE.md) · [Pilot runbook](docs/PILOT_RUNBOOK.md) · [Offline client POC](docs/CLIENT_POC_OFFLINE_GUIDE.md) |
+| **Integrate** | [Integration guide](docs/INTEGRATION_GUIDE.md) (cameras, NVRs, RTSP, auth) |
+| **Architecture** | [Architecture](docs/ARCHITECTURE.md) · [Engine v2 specification](docs/ENGINE_V2_ARCHITECTURE_SPECIFICATION.md) · [Runtime controller](docs/runtime-controller.md) · [Runtime sync](docs/runtime-sync.md) |
+| **Data integrity** | [Deterministic event IDs](docs/DETERMINISTIC_EVENT_ID.md) · [Idempotent ingestion](docs/idempotent-ingestion.md) · [Integrity model](docs/integrity-model.md) · [Provenance tracking](docs/provenance-tracking.md) · [Version auditability](docs/version-auditability.md) |
+| **Identity** | [Track identity fusion](docs/track_identity_fusion.md) · [Adaptive quality pipeline](docs/adaptive_quality_pipeline.md) |
+| **Compliance** | [Model compliance](docs/MODEL_COMPLIANCE.md) · [Model inventory](models/README.md) |
+| **Batch forensics** | [Batch forensic engines](docs/BATCH_FORENSIC_ENGINES.md) · [Engine v2 changelog](docs/ENGINE_V2_AND_SECURITY_AUDIT_CHANGELOG.md) · [30-day cloud GPU guide](docs/JARVISLABS_30DAY_EXECUTION_GUIDE.md) |
+| **Plans** | [Detection optimization](docs/DETECTION_OPTIMIZATION_PLAN.md) · [Smooth live view](docs/SMOOTH_LIVE_VIEW_PLAN.md) (both proposed) |
+
+---
+
+## Status
+
+A pilot release is tagged `pilot-2026-12-10`. Model licence review has open items on training-data provenance (see
+[docs/MODEL_COMPLIANCE.md](docs/MODEL_COMPLIANCE.md)) that must be closed before a customer freeze.
+
+## License
+
+No open-source licence is granted. All rights are reserved by the project owner unless a `LICENSE` file says
+otherwise. Third-party models keep their own licences, listed in [models/README.md](models/README.md).
+
+<p align="center">
+  <br>
+  <img src="assets/thoorigai_logo.jpg" alt="ThoorigAI Infotech" height="56"><br>
+  <sub>Built by ThoorigAI Infotech</sub>
+</p>
